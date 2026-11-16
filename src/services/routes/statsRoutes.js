@@ -76,8 +76,7 @@ router.get('/models', async (req, res) => {
 router.get('/usage', async (req, res) => {
     try {
         const { days = 7 } = req.query
-        const stats = await usageStats.getStats(parseInt(days))
-        const today = await usageStats.getTodayStats()
+        const [stats, today] = await Promise.all([usageStats.getStats(parseInt(days)), usageStats.getTodayStats()])
         res.json(ApiResponse.ok({ ...stats, today }))
     } catch (error) {
         res.status(500).json(ApiResponse.fail(null, error.message))

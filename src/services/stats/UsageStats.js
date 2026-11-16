@@ -479,6 +479,24 @@ class UsageStats {
             await redisClient.hincrby(channelKey, field, value)
         }
 
+        // 排行维度聚合只写按天 hash，供 getStats/getModelRanking/getChannelRanking
+        // 直接读取，避免每次汇总都 JSON.parse 大量完整请求正文
+        const modelPrefix = `model:${record.model}`
+        const channelPrefix = `channel:${record.channelId}`
+        const rankUpdates = [
+            [`${modelPrefix}:calls`, 1],
+            [`${modelPrefix}:tokens`, record.totalTokens || 0],
+            [`${modelPrefix}:duration`, record.duration || 0],
+            [`${channelPrefix}:calls`, 1],
+            [`${channelPrefix}:successCalls`, record.success ? 1 : 0],
+            [`${channelPrefix}:tokens`, record.totalTokens || 0],
+            [`${channelPrefix}:duration`, record.duration || 0]
+        ]
+        for (const [field, value] of rankUpdates) {
+            await redisClient.hincrby(statsKey, field, value)
+        }
+        await redisClient.hset(statsKey, `${channelPrefix}:name`, record.channelName || record.channelId)
+
         // 设置过期时间
         await redisClient.expire(statsKey, 86400 * 30) // 30天
         await redisClient.expire(hourlyKey, 86400 * 7) // 7天
@@ -638,20 +656,131 @@ class UsageStats {
     }
 
     /**
+     * 生成最近 days 天的按天聚合 hash key（UTC 自然日）。
+     * @param {number} days
+     * @returns {string[]}
+     */
+    _recentDayKeys(days) {
+        const keys = []
+        const now = Date.now()
+        for (let i = 0; i < days; i++) {
+            keys.push(`${STATS_KEY}:${new Date(now - i * 86400000).toISOString().split('T')[0]}`)
+        }
+        return keys
+    }
+
+    /**
+     * 读取按天聚合 hash 并累加出汇总、模型排行、渠道排行。
+     * 只处理轻量数值字段，不解析 request/response 正文。
+     * @param {number} days
+     * @returns {Promise<{totals: Object, modelCounts: Object, channelCounts: Object}>}
+     */
+    async _readDailyAggregates(days) {
+        const totals = {
+            totalCalls: 0,
+            successCalls: 0,
+            failedCalls: 0,
+            totalInputTokens: 0,
+            totalOutputTokens: 0,
+            totalCacheReadTokens: 0,
+            totalCacheWriteTokens: 0,
+            totalCacheReadCount: 0,
+            totalCacheWriteCount: 0,
+            totalReasoningTokens: 0,
+            totalDuration: 0
+        }
+        const modelCounts = {}
+        const channelCounts = {}
+        for (const key of this._recentDayKeys(days)) {
+            let stats
+            try {
+                stats = await redisClient.hgetall(key)
+            } catch {
+                continue
+            }
+            if (!stats || Object.keys(stats).length === 0) continue
+            for (const field of Object.keys(totals)) {
+                totals[field] += parseInt(stats[field] || '0') || 0
+            }
+            for (const [field, raw] of Object.entries(stats)) {
+                const value = parseInt(raw || '0') || 0
+                if (field.startsWith('model:')) {
+                    const sep = field.lastIndexOf(':')
+                    const model = field.slice('model:'.length, sep)
+                    const metric = field.slice(sep + 1)
+                    if (!model || !['calls', 'tokens', 'duration'].includes(metric)) continue
+                    if (!modelCounts[model]) modelCounts[model] = { model, calls: 0, tokens: 0, duration: 0 }
+                    modelCounts[model][metric] += value
+                } else if (field.startsWith('channel:')) {
+                    const sep = field.lastIndexOf(':')
+                    const channelId = field.slice('channel:'.length, sep)
+                    const metric = field.slice(sep + 1)
+                    if (!channelId) continue
+                    if (!channelCounts[channelId]) {
+                        channelCounts[channelId] = {
+                            channelId,
+                            channelName: stats[`channel:${channelId}:name`] || channelId,
+                            calls: 0,
+                            successCalls: 0,
+                            tokens: 0,
+                            duration: 0
+                        }
+                    }
+                    if (['calls', 'successCalls', 'tokens', 'duration'].includes(metric)) {
+                        channelCounts[channelId][metric] += value
+                    }
+                }
+            }
+        }
+        return { totals, modelCounts, channelCounts }
+    }
+
+    /**
+     * 读取最近若干条记录正文（仅用于 /usage 的 recent 字段与详情能力）。
+     * @param {number} limit
+     * @returns {Promise<Object[]>}
+     */
+    async _readRecentLight(limit) {
+        try {
+            const raw = await redisClient.lrange(STATS_LIST_KEY, 0, limit - 1)
+            return (Array.isArray(raw) ? raw : []).map(item => this._parseRaw(item)).filter(Boolean)
+        } catch {
+            return this.recentStats.slice(0, limit)
+        }
+    }
+
+    /**
      * 获取指定天数内的使用统计
      */
     async getStats(days = 7) {
         const safeDays = Math.max(1, Math.min(90, Number(days) || 7))
         const since = Date.now() - safeDays * 24 * 60 * 60 * 1000
-        const records = await this.getRecent(MAX_RECORDS, { startTime: since })
-        return {
-            days: safeDays,
-            since,
-            ...this.calculateStats(records, `${safeDays}d`),
-            modelRanking: await this.getModelRanking(20),
-            channelRanking: await this.getChannelRanking(20),
-            recent: records.slice(0, 100)
+        const aggregate = await this._readDailyAggregates(Math.min(safeDays, 30))
+        let stats
+        if (aggregate.totals.totalCalls > 0) {
+            stats = {
+                label: `${safeDays}d`,
+                ...aggregate.totals,
+                avgDuration:
+                    aggregate.totals.totalCalls > 0
+                        ? Math.round(aggregate.totals.totalDuration / aggregate.totals.totalCalls)
+                        : 0,
+                successRate:
+                    aggregate.totals.totalCalls > 0
+                        ? Math.round((aggregate.totals.successCalls / aggregate.totals.totalCalls) * 100)
+                        : 0
+            }
+        } else {
+            // 聚合 hash 缺失时回退到记录扫描，保证不返回空统计
+            const records = await this.getRecent(MAX_RECORDS, { startTime: since })
+            stats = this.calculateStats(records, `${safeDays}d`)
         }
+        const [modelRanking, channelRanking, recent] = await Promise.all([
+            this.getModelRanking(20),
+            this.getChannelRanking(20),
+            this._readRecentLight(100)
+        ])
+        return { days: safeDays, since, ...stats, modelRanking, channelRanking, recent }
     }
 
     /**
@@ -759,52 +888,20 @@ class UsageStats {
     }
 
     /**
-     * 获取模型使用排行
+     * 获取模型使用排行（读按天聚合 hash，不解析请求正文）
      */
     async getModelRanking(limit = 10) {
-        const records = await this.getRecent(1000)
-        const modelCounts = {}
-
-        for (const record of records) {
-            const model = record.model
-            if (!modelCounts[model]) {
-                modelCounts[model] = { model, calls: 0, tokens: 0, duration: 0 }
-            }
-            modelCounts[model].calls++
-            modelCounts[model].tokens += record.totalTokens || 0
-            modelCounts[model].duration += record.duration || 0
-        }
-
+        const { modelCounts } = await this._readDailyAggregates(30)
         return Object.values(modelCounts)
             .sort((a, b) => b.calls - a.calls)
             .slice(0, limit)
     }
 
     /**
-     * 获取渠道使用排行
+     * 获取渠道使用排行（读按天聚合 hash，不解析请求正文）
      */
     async getChannelRanking(limit = 10) {
-        const records = await this.getRecent(1000)
-        const channelCounts = {}
-
-        for (const record of records) {
-            const id = record.channelId
-            if (!channelCounts[id]) {
-                channelCounts[id] = {
-                    channelId: id,
-                    channelName: record.channelName,
-                    calls: 0,
-                    successCalls: 0,
-                    tokens: 0,
-                    duration: 0
-                }
-            }
-            channelCounts[id].calls++
-            if (record.success) channelCounts[id].successCalls++
-            channelCounts[id].tokens += record.totalTokens || 0
-            channelCounts[id].duration += record.duration || 0
-        }
-
+        const { channelCounts } = await this._readDailyAggregates(30)
         return Object.values(channelCounts)
             .sort((a, b) => b.calls - a.calls)
             .slice(0, limit)

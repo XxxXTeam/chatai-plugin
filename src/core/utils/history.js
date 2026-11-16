@@ -32,14 +32,15 @@ class DefaultHistoryManager {
     /**
      * @param {string} [messageId]
      * @param {string} [conversationId]
+     * @param {number} [limit] - 读取条数，默认 100
      * @returns {Promise<HistoryMessage[]>}
      */
-    async getHistory(messageId, conversationId) {
+    async getHistory(messageId, conversationId, limit = 100) {
         if (!conversationId) {
             return []
         }
 
-        const history = databaseService.getMessages(conversationId, 100) // Default limit 100
+        const history = databaseService.getMessages(conversationId, limit)
 
         if (!messageId) {
             return history

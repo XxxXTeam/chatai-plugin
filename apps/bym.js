@@ -455,11 +455,14 @@ export class bym extends plugin {
                 }
             }
 
+            // 动态上下文单独收集，交由 ChatService 放到系统提示词末尾，
+            // 保证固定人设与静态资料位于稳定前缀（Prompt Cache 友好）
+            let dynamicContext = ''
             if (e.sender) {
-                systemPrompt += `\n当前对话者: ${e.sender.card || e.sender.nickname || '未知用户'}`
+                dynamicContext += `\n当前对话者: ${e.sender.card || e.sender.nickname || '未知用户'}`
             }
             if (e.group_name) {
-                systemPrompt += `\n当前群聊: ${e.group_name}`
+                dynamicContext += `\n当前群聊: ${e.group_name}`
             }
 
             // 获取温度和maxTokens：优先群组配置 > 全局配置
@@ -502,7 +505,7 @@ export class bym extends plugin {
                             .join('\n')
 
                         if (contextText.trim()) {
-                            systemPrompt += `
+                            dynamicContext += `
 
 【最近群聊记录】
 ${contextText}
@@ -537,7 +540,8 @@ ${contextText}
                 // 伪人模式在下方自行记录统计（含触发信息），避免同一次调用被记成 chat + bym 两条
                 skipStats: true,
                 model: bymModel,
-                prefixPersona: systemPrompt, // 使用伪人系统提示
+                prefixPersona: systemPrompt, // 使用伪人系统提示（仅固定人设）
+                dynamicContext, // 每轮变化的上下文，由 ChatService 置于提示词末尾
                 event: e,
                 disableTools: !bymEnableTools, // 伪人模式是否使用工具
                 temperature: bymTemperature,
@@ -557,8 +561,8 @@ ${contextText}
             // 记录统计（使用 statsService.recordApiCall 确保正确记录）
             try {
                 await statsService.recordApiCall({
-                    channelId: 'bym',
-                    channelName: '伪人模式',
+                    channelId: chatResult.usedChannel?.id || 'bym',
+                    channelName: chatResult.usedChannel?.name || '伪人模式',
                     model: bymModel,
                     reportedModel: response.model || null,
                     duration: Date.now() - bymStartTime,

@@ -156,7 +156,8 @@ export class ChatService {
             skipPersona = false, // 跳过人设获取（用于总结等场景）
             temperature: overrideTemperature, // 覆盖温度参数
             maxTokens: overrideMaxTokens, // 覆盖最大token参数
-            source = 'chat' // 统计来源标签（chat/game/bym等）
+            source = 'chat', // 统计来源标签（chat/game/bym等）
+            dynamicContext = null // 每轮变化的上下文（BYM 等），追加到系统提示词末尾
         } = options
 
         // 调试信息收集
@@ -1007,6 +1008,9 @@ export class ChatService {
                 systemPrompt += personalTagContext
             }
         }
+        if (dynamicContext) {
+            systemPrompt += '\n\n' + dynamicContext
+        }
         if (!shouldDisableSystemPrompt && systemPrompt && systemPrompt.trim()) {
             messages.push({ role: 'system', content: [{ type: 'text', text: systemPrompt }] })
         } else if (shouldDisableSystemPrompt) {
@@ -1070,6 +1074,8 @@ export class ChatService {
             systemPromptConfig: channelPromptState.systemPromptConfig,
             stream: useStreaming,
             disableHistoryRead: skipHistory,
+            prebuiltHistory: validHistory,
+            historyLimit,
             ...thinkingOptions,
             event,
             presetId: effectivePresetId,
@@ -1525,7 +1531,11 @@ export class ChatService {
             requestedModel: llmModel,
             toolCallLogs: allToolLogs,
             debugInfo, // 调试信息（仅在 debugMode 时有值）
-            autoEndInfo // 自动结束信息（如果触发）
+            autoEndInfo, // 自动结束信息（如果触发）
+            usedChannel: {
+                id: (actualUsedChannel || channel)?.id ?? null,
+                name: (actualUsedChannel || channel)?.name ?? null
+            }
         }
     }
 

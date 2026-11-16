@@ -67,28 +67,54 @@ function resolveOpenAIResponsesOptions(options = {}, clientOptions = {}) {
     }
 }
 
-function normalizeOpenAIUsage(usage = {}) {
-    const promptDetails = usage.prompt_tokens_details || usage.input_tokens_details || {}
-    const completionDetails = usage.completion_tokens_details || usage.output_tokens_details || {}
+/**
+ * 从候选值中取首个正数，忽略 0 / undefined / 非数字。
+ * 上游 usage 会把缓存 token 分散在 Chat Completions 的 prompt_tokens_details、
+ * Responses 的 input_tokens_details、以及中转自定义扁平字段里；对象级 `a || b`
+ * 会在 a 为 0 或 {} 时把 b 的有效值短路掉，故按字段逐个取正值。
+ * @param {...*} values - 候选值，按优先级排列
+ * @returns {number} 首个正数，全部无效时返回 0
+ */
+function pickPositive(...values) {
+    for (const value of values) {
+        const num = Number(value)
+        if (Number.isFinite(num) && num > 0) return num
+    }
+    return 0
+}
+
+export function normalizeOpenAIUsage(usage = {}) {
+    const promptDetails = usage.prompt_tokens_details || {}
+    const inputDetails = usage.input_tokens_details || {}
+    const completionDetails = usage.completion_tokens_details || {}
+    const outputDetails = usage.output_tokens_details || {}
     const promptTokens = usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokens
     const completionTokens = usage.completion_tokens ?? usage.output_tokens ?? usage.completionTokens
     const totalTokens =
         usage.total_tokens ?? usage.totalTokens ?? ((promptTokens || 0) + (completionTokens || 0) || undefined)
-    const cacheReadTokens =
-        promptDetails.cached_tokens ||
-        usage.cache_read_input_tokens ||
-        usage.cacheReadTokens ||
-        usage.cachedTokens ||
-        usage.cached_tokens ||
-        0
-    const cacheWriteTokens =
-        promptDetails.cache_creation_tokens ||
-        usage.cache_creation_input_tokens ||
-        usage.cacheWriteTokens ||
-        usage.cacheCreationTokens ||
-        usage.cache_creation_tokens ||
-        0
-    const reasoningTokens = completionDetails.reasoning_tokens || usage.reasoning_tokens || usage.reasoningTokens || 0
+    const cacheReadTokens = pickPositive(
+        promptDetails.cached_tokens,
+        inputDetails.cached_tokens,
+        usage.cache_read_input_tokens,
+        usage.cacheReadTokens,
+        usage.cachedTokens,
+        usage.cached_tokens,
+        usage.cachedContentTokenCount
+    )
+    const cacheWriteTokens = pickPositive(
+        promptDetails.cache_creation_tokens,
+        inputDetails.cache_creation_tokens,
+        usage.cache_creation_input_tokens,
+        usage.cacheWriteTokens,
+        usage.cacheCreationTokens,
+        usage.cache_creation_tokens
+    )
+    const reasoningTokens = pickPositive(
+        completionDetails.reasoning_tokens,
+        outputDetails.reasoning_tokens,
+        usage.reasoning_tokens,
+        usage.reasoningTokens
+    )
     return {
         prompt_tokens: promptTokens,
         completion_tokens: completionTokens,
@@ -107,11 +133,23 @@ function normalizeOpenAIUsage(usage = {}) {
         cacheCreationTokens: cacheWriteTokens,
         cacheReadCount: usage.cacheReadCount || (cacheReadTokens > 0 ? 1 : 0),
         cacheWriteCount: usage.cacheWriteCount || (cacheWriteTokens > 0 ? 1 : 0),
-        reasoningTokens
+        reasoningTokens,
+        prompt_tokens_details: {
+            ...promptDetails,
+            cached_tokens: cacheReadTokens,
+            cache_creation_tokens: cacheWriteTokens
+        },
+        input_tokens_details: {
+            ...inputDetails,
+            cached_tokens: cacheReadTokens,
+            cache_creation_tokens: cacheWriteTokens
+        },
+        completion_tokens_details: { ...completionDetails, reasoning_tokens: reasoningTokens },
+        output_tokens_details: { ...outputDetails, reasoning_tokens: reasoningTokens }
     }
 }
 
-function attachUsageModel(usage = {}, model) {
+export function attachUsageModel(usage = {}, model) {
     const normalized = normalizeOpenAIUsage(usage || {})
     const responseModel = model || usage.responseModel || usage.model
     if (responseModel) {

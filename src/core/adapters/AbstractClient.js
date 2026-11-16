@@ -1958,9 +1958,21 @@ export class AbstractClient {
             await this.options.ready()
 
             const apiKey = await getKey(this.apiKey, this.multipleKeyStrategy)
-            const histories = options.disableHistoryRead
-                ? []
-                : await this.historyManager.getHistory(options.parentMessageId, options.conversationId)
+            let histories
+            if (options.disableHistoryRead) {
+                histories = []
+            } else if (message !== undefined && Array.isArray(options.prebuiltHistory)) {
+                // 首轮：消费上层已筛选/标注的历史，避免重新读取并绕过配置
+                histories = options.prebuiltHistory.slice()
+            } else {
+                // 工具循环递归（message 为 undefined）或未预置历史时，读取完整持久化链，
+                // 保留 parent 过滤与多轮工具消息
+                histories = await this.historyManager.getHistory(
+                    options.parentMessageId,
+                    options.conversationId,
+                    options.historyLimit
+                )
+            }
             this.context.setHistoryMessages(histories)
 
             if (!options.conversationId) {

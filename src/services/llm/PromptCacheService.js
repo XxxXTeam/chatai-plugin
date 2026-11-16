@@ -116,11 +116,39 @@ function rotate(channelId) {
  * @param {Object|null|undefined} usage - 上游归一化后的 usage 对象
  * @returns {'hit'|'miss'|'evicted'|'none'} 感知结论
  */
+/**
+ * 取候选值中首个正数，忽略 0 / undefined / 非数字。
+ * 兼容上游把缓存 token 放在扁平字段或 details 嵌套对象里的不同形状。
+ * @param {...*} values - 候选值，按优先级排列
+ * @returns {number} 首个正数，全部无效时返回 0
+ */
+function firstPositive(...values) {
+    for (const value of values) {
+        const num = Number(value)
+        if (Number.isFinite(num) && num > 0) return num
+    }
+    return 0
+}
+
 export function noteUsage(channelId, usage) {
     if (usage == null) return 'none'
-    const cacheReadTokens = usage?.cacheReadTokens ?? usage?.cache_read_input_tokens ?? usage?.cachedTokens ?? 0
-    const cacheCreationTokens =
-        usage?.cacheCreationTokens ?? usage?.cache_creation_input_tokens ?? usage?.cacheWriteTokens ?? 0
+    const cacheReadTokens = firstPositive(
+        usage?.cacheReadTokens,
+        usage?.cache_read_input_tokens,
+        usage?.cachedTokens,
+        usage?.cached_tokens,
+        usage?.prompt_tokens_details?.cached_tokens,
+        usage?.input_tokens_details?.cached_tokens,
+        usage?.cachedContentTokenCount
+    )
+    const cacheCreationTokens = firstPositive(
+        usage?.cacheCreationTokens,
+        usage?.cache_creation_input_tokens,
+        usage?.cacheWriteTokens,
+        usage?.cache_creation_tokens,
+        usage?.prompt_tokens_details?.cache_creation_tokens,
+        usage?.input_tokens_details?.cache_creation_tokens
+    )
     if (cacheReadTokens > 0 && cacheCreationTokens === 0) {
         return 'hit'
     }

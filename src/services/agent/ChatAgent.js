@@ -622,6 +622,8 @@ export class ChatAgent {
             systemPromptConfig: channelPromptState.systemPromptConfig,
             stream: stream || channelStreaming.enabled === true,
             disableHistoryRead: skipHistory,
+            prebuiltHistory: validHistory,
+            historyLimit,
             ...thinkingOptions,
             event,
             presetId: effectivePresetId,

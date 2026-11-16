@@ -59,4 +59,3 @@ pnpm-lock.yaml
 .eslintcache
 .lsp-mcp/
 test/*
-!test/llmDelegatorCore.test.js
