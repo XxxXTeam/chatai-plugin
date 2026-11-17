@@ -1,6 +1,6 @@
 /* eslint-disable */
 
-const BUILD_VERSION = 'e207831a0fff'
+const BUILD_VERSION = 'b0834e4b2e19'
 const CACHE_NAME = 'chatai-assets-' + BUILD_VERSION
 const BASE = '/chatai'
 const PRECACHE = [
@@ -22,6 +22,7 @@ const PRECACHE = [
     "/chatai/_next/static/chunks/28af3cff079e4919.js",
     "/chatai/_next/static/chunks/2ab531ed1a00e36e.js",
     "/chatai/_next/static/chunks/2fbf03ab80ba193c.js",
+    "/chatai/_next/static/chunks/314204c42746fa68.css",
     "/chatai/_next/static/chunks/34d1219374870213.js",
     "/chatai/_next/static/chunks/355bb872143ef3d1.js",
     "/chatai/_next/static/chunks/36bf899908015437.js",
@@ -44,21 +45,20 @@ const PRECACHE = [
     "/chatai/_next/static/chunks/6eb13248133d59b4.js",
     "/chatai/_next/static/chunks/7ec5a62611f0e431.js",
     "/chatai/_next/static/chunks/81d8a48ff735f6a4.js",
-    "/chatai/_next/static/chunks/87fe6adc69d5a3a3.css",
     "/chatai/_next/static/chunks/8fc1bb4ca179bba9.js",
     "/chatai/_next/static/chunks/90cb6a09b09abc64.js",
     "/chatai/_next/static/chunks/910b6abe6aa1aa4a.js",
     "/chatai/_next/static/chunks/920ddcad96e11999.css",
+    "/chatai/_next/static/chunks/9b22b5b35935854f.js",
     "/chatai/_next/static/chunks/9b2c5451f0b67975.js",
+    "/chatai/_next/static/chunks/9eac02f5ef348887.js",
     "/chatai/_next/static/chunks/9f46749ac97b863a.js",
     "/chatai/_next/static/chunks/a477c7fdd9611242.js",
-    "/chatai/_next/static/chunks/a6490fb951ddd9b1.js",
     "/chatai/_next/static/chunks/a6dad97d9634a72d.js",
     "/chatai/_next/static/chunks/a6dad97d9634a72d.js.map",
     "/chatai/_next/static/chunks/aa5237083c508fce.js",
     "/chatai/_next/static/chunks/af1264b170dd3b20.js",
     "/chatai/_next/static/chunks/b554ca9bb56aab97.js",
-    "/chatai/_next/static/chunks/b8ca5a5d096c4833.js",
     "/chatai/_next/static/chunks/b9683c2050736825.js",
     "/chatai/_next/static/chunks/bc47e5b5617f8433.js",
     "/chatai/_next/static/chunks/bf728d22cf07951e.js",
@@ -79,9 +79,9 @@ const PRECACHE = [
     "/chatai/_next/static/chunks/ffc6f60fe91ac0a9.js",
     "/chatai/_next/static/chunks/turbopack-6f7fb830c500f7c9.js",
     "/chatai/_next/static/media/favicon.0b3bf435.ico",
-    "/chatai/_next/static/zDmtnMiot1Ya2_mEYrmgO/_buildManifest.js",
-    "/chatai/_next/static/zDmtnMiot1Ya2_mEYrmgO/_clientMiddlewareManifest.json",
-    "/chatai/_next/static/zDmtnMiot1Ya2_mEYrmgO/_ssgManifest.js",
+    "/chatai/_next/static/wvWtEt9SxHbODpLvqmHB3/_buildManifest.js",
+    "/chatai/_next/static/wvWtEt9SxHbODpLvqmHB3/_clientMiddlewareManifest.json",
+    "/chatai/_next/static/wvWtEt9SxHbODpLvqmHB3/_ssgManifest.js",
     "/chatai/favicon.ico",
     "/chatai/file.svg",
     "/chatai/globe.svg",
