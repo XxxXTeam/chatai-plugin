@@ -1,0 +1,478 @@
+// Execute complete current-worktree classes, never import production services.
+// Provider, config, filesystem/DB writes, timers and external services are isolated.
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import vm from 'node:vm'
+import crypto from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
+
+const root = new URL('../../', import.meta.url)
+const quiet = { debug() {}, info() {}, warn() {}, error() {}, mark() {}, level: 'info' }
+const noop = () => {}
+const failIO = () => {
+    throw new Error('Production IO is forbidden in the BYM fixture')
+}
+
+export function createBymFixture({
+    settings: overrides = {},
+    history = [],
+    channel: channelOverrides = {},
+    tools = []
+} = {}) {
+    const safety = { blockedImports: 0, memoryAccessUpdates: 0 }
+    function load(file, names, bindings = {}, transform = value => value) {
+        const source = transform(fs.readFileSync(new URL(file, root), 'utf8'))
+            .replace(/^import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '')
+            .replace(/^import\s+['"][^'"]+['"]\s*$/gm, '')
+            .replace(/^export\s+(?=class |const |function |async function )/gm, '')
+            .replace(/^export default\s*\{[\s\S]*?^\}/gm, '')
+            .replace(/^export default[^\n]*$/gm, '')
+            .replace(/^export\s*\{\s*\}\s*$/gm, '')
+        const context = vm.createContext({
+            crypto,
+            createHash: crypto.createHash,
+            structuredClone,
+            console: quiet,
+            logger: quiet,
+            global: {},
+            URL,
+            Buffer,
+            setTimeout,
+            clearTimeout,
+            ...bindings
+        })
+        new vm.Script(source + '\n;globalThis.result={' + names.join(',') + '}', {
+            filename: new URL(file, root).pathname,
+            importModuleDynamically() {
+                safety.blockedImports++
+                return Promise.reject(new Error('Dynamic imports forbidden'))
+            }
+        }).runInContext(context)
+        return context.result
+    }
+    const state = {
+        history: structuredClone(history),
+        persisted: structuredClone(history),
+        memories: [],
+        groupMemory: null,
+        graph: '',
+        skill: '',
+        tag: '',
+        knowledge: 'STATIC_KNOWLEDGE',
+        systemPrompt: 'STATIC_PERSONA TAG_DEFINITION',
+        provider: null,
+        logFailure: false,
+        bodyOverride: null
+    }
+    const wires = [],
+        saves = [],
+        reads = [],
+        selectedReads = [],
+        finalOptions = [],
+        logs = [],
+        resolverStates = []
+    const logService = {
+        apiError: failIO,
+        write(...args) {
+            if (state.logFailure) throw new Error('Sensitive logger failure must not escape')
+            logs.push(structuredClone(args))
+        }
+    }
+    const settings = {
+        'llm.defaultModel': 'fixture-model',
+        'llm.defaultChatPresetId': 'default',
+        'llm.fallback': { enabled: false, models: [], maxRetries: 1, emptyRetries: 0 },
+        'context.autoContext.maxHistoryMessages': 3,
+        'context.groupContextSharing': true,
+        'memory.enabled': false,
+        ...overrides
+    }
+    const config = { get: key => settings[key] }
+    const tooling = load('src/core/adapters/tooling.js', [
+        'attachToolMetadata',
+        'getToolDefinitionName',
+        'getToolIdentity',
+        'normalizeAnyToolCallId',
+        'mergeToolDefinitions',
+        'resolveToolChoice',
+        'toOpenAIChatTool'
+    ])
+    const converters = load('src/core/utils/converter.js', [
+        'registerIntoChaiteConverter',
+        'getIntoChaiteConverter',
+        'registerFromChaiteConverter',
+        'getFromChaiteConverter',
+        'registerFromChaiteToolConverter',
+        'getFromChaiteToolConverter'
+    ])
+    load('src/core/adapters/openai/converter.js', [], { ...converters, ...tooling })
+    const { SendMessageOption } = load('src/core/types/adapter.js', ['SendMessageOption'])
+    const abstract = load(
+        'src/core/adapters/AbstractClient.js',
+        [
+            'AbstractClient',
+            'preprocessImageUrls',
+            'needsImageBase64Preprocess',
+            'parseXmlToolCalls',
+            'resolveModelName'
+        ],
+        {
+            ...tooling,
+            config,
+            SendMessageOption,
+            asyncLocalStorage: new AsyncLocalStorage(),
+            getKey: async () => 'fixture-key',
+            logService
+        }
+    )
+    const traceFile = 'src/services/llm/BymPromptCacheTrace.js'
+    // An absent helper is a no-op only during RED; integration assertions must fail, not module loading.
+    const traceHelper = fs.existsSync(new URL(traceFile, root))
+        ? load(traceFile, ['traceBymResponsesPayload'], { logService })
+        : { traceBymResponsesPayload: noop }
+    function response(output = [{ type: 'message', content: [{ type: 'output_text', text: 'OK' }] }]) {
+        return {
+            id: crypto.randomUUID(),
+            status: 'completed',
+            model: 'fixture-model',
+            output,
+            usage: { input_tokens: 10, output_tokens: 1 }
+        }
+    }
+    class FakeSDK {
+        constructor() {
+            this.responses = {
+                create: async payload => {
+                    wires.push(structuredClone(payload))
+                    const data = state.provider ? await state.provider(payload, wires.length) : response()
+                    if (!payload.stream) return data
+                    return (async function* () {
+                        yield { type: 'response.output_text.delta', delta: 'OK' }
+                        yield { type: 'response.completed', response: data }
+                    })()
+                }
+            }
+            this.chat = {
+                completions: {
+                    create: async payload => {
+                        wires.push(structuredClone(payload))
+                        return {
+                            id: 'chat-fixture',
+                            model: 'fixture-model',
+                            choices: [{ message: { role: 'assistant', content: 'OK' } }],
+                            usage: { prompt_tokens: 10, completion_tokens: 1 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const { OpenAIClient } = load(
+        'src/core/adapters/openai/OpenAIClient.js',
+        ['OpenAIClient'],
+        {
+            ...abstract,
+            ...tooling,
+            ...converters,
+            ...traceHelper,
+            OpenAI: FakeSDK,
+            chatLogger: quiet,
+            logService,
+            proxyService: { getChannelProxyAgent: () => null },
+            requestTemplateService: {
+                buildHeaders: () => ({}),
+                buildRequestBody: () => state.bodyOverride
+            },
+            __testGetKey: async () => 'fixture-key'
+        },
+        source =>
+            source.replace(
+                "await import('../../utils/helpers.js').then(m => m.getKey(this.apiKey, this.multipleKeyStrategy))",
+                'await __testGetKey()'
+            )
+    )
+    const { DefaultHistoryManager } = load('src/core/utils/history.js', ['DefaultHistoryManager'], {
+        databaseService: {
+            init: noop,
+            getMessages: (_conversationId, limit) => structuredClone(state.persisted).slice(-limit),
+            saveMessage: (conversationId, value) => {
+                saves.push({ message: structuredClone(value), conversationId })
+                state.persisted.push(structuredClone(value))
+            },
+            deleteConversation: failIO
+        }
+    })
+    const actualHistoryManager = new DefaultHistoryManager()
+    const historyManager = {
+        getHistory: async (...args) => {
+            reads.push(args)
+            return actualHistoryManager.getHistory(...args)
+        },
+        saveHistory: (...args) => actualHistoryManager.saveHistory(...args),
+        deleteConversation: failIO
+    }
+    const realClient = Object.create(OpenAIClient.prototype)
+    Object.assign(realClient, {
+        name: 'openai',
+        tools: [],
+        features: [],
+        baseUrl: 'http://offline.invalid/v1',
+        endpoints: {},
+        apiKey: 'fixture-key',
+        logger: quiet,
+        historyManager,
+        options: { apiInterface: 'responses', imageConfig: { transferMode: 'url' }, ready: async () => {} },
+        context: { setOptions: noop, setHistoryMessages: noop, setClient: noop }
+    })
+    const wiredClient = {
+        options: realClient.options,
+        tools: [],
+        setOnMessageWithToolCall: noop,
+        async sendMessage(message, options) {
+            finalOptions.push(structuredClone(options))
+            return realClient.sendMessage(message, options)
+        }
+    }
+    const { ContextManager, buildGroupEnvironmentPrompt } = load(
+        'src/services/llm/ContextManager.js',
+        ['ContextManager', 'buildGroupEnvironmentPrompt'],
+        { chatLogger: quiet, config }
+    )
+    const { resolveChannelSystemPrompt } = load('src/services/llm/SystemPromptConfig.js', [
+        'resolveChannelSystemPrompt'
+    ])
+    const memoryTypes = load('src/services/memory/MemoryTypes.js', ['MemoryCategory', 'getCategoryLabel'])
+    const { memoryService } = load('src/services/memory/MemoryService.js', ['memoryService'], {
+        chatLogger: quiet,
+        ...memoryTypes,
+        databaseService: {
+            init: failIO,
+            db: {
+                prepare(sql) {
+                    assert.ok(sql.includes('UPDATE structured_memories SET access_count'))
+                    return {
+                        run() {
+                            safety.memoryAccessUpdates++
+                        }
+                    }
+                }
+            }
+        }
+    })
+    memoryService.ensureInit = async () => {}
+    memoryService.getMemoriesByUser = async () => structuredClone(state.memories)
+    const memoryManager = {
+        getGroupMemoryContext: async () => state.groupMemory,
+        getMemoryContext: async () => '',
+        extractMemoryFromConversation: async () => {}
+    }
+    const memoryAssembly = load(
+        'src/services/llm/MemoryContextAssembly.js',
+        ['buildMemoryBlock', 'buildKnowledgeGraphBlock', 'getMemoryToolGuides'],
+        {
+            chatLogger: quiet,
+            __testImport: async name => {
+                if (name === '../memory/MemoryService.js') return { memoryService }
+                if (name === '../storage/MemoryManager.js') return { memoryManager }
+                if (name === '../storage/KnowledgeGraphService.js')
+                    return {
+                        knowledgeGraphService: { init: async () => {}, getKnowledgeContext: () => state.graph }
+                    }
+                throw new Error(`Unexpected isolated dependency: ${name}`)
+            }
+        },
+        source => source.replaceAll(/await import\(('.*?')\)/g, 'await __testImport($1)')
+    )
+    const { PromptCacheService } = load('src/services/llm/PromptCacheService.js', ['PromptCacheService'], {
+        chatLogger: quiet
+    })
+    const channel = {
+        id: 'bym-fixture',
+        name: 'Offline BYM',
+        adapterType: 'openai',
+        models: ['fixture-model'],
+        enabled: true,
+        apiInterface: 'responses',
+        baseUrl: 'http://offline.invalid/v1',
+        advanced: { llm: {}, streaming: {} },
+        ...channelOverrides
+    }
+    const channelManager = {
+        channels: new Map([[channel.id, channel]]),
+        init: async () => {},
+        getBestChannel: () => channel,
+        getChannelKey: () => ({ key: 'fixture-key', keyIndex: 0 }),
+        getActualModel: () => ({ actualModel: 'fixture-model', mapped: false }),
+        startRequest: noop,
+        endRequest: noop,
+        reportUsage: noop,
+        reportSuccess: noop,
+        resetChannelError: noop
+    }
+    const LlmService = {
+        getModel: () => 'fixture-model',
+        createClient: async options => {
+            Object.assign(realClient.options, options)
+            realClient.tools = options.preSelectedTools || []
+            wiredClient.tools = realClient.tools
+            return wiredClient
+        }
+    }
+    const { delegateRequest } = load('src/services/llm/LlmDelegator.js', ['delegateRequest'], {
+        chatLogger: quiet,
+        config,
+        channelManager,
+        LlmService,
+        PromptCacheService,
+        computeDelay: () => 0,
+        classifyRetryError: () => ({ type: 'fatal' }),
+        expectRetryable: () => false,
+        pickChannelRetryPolicy: () => ({})
+    })
+    const scope = {
+        init: async () => {},
+        checkUsageLimit: async () => ({ allowed: true }),
+        isGlobalModelForbidden: async () => false,
+        getGroupChannelConfig: async () => null,
+        getEffectiveSettings: async () => ({}),
+        getIndependentPrompt: async (_g, _u, prompt) => ({ prompt }),
+        incrementUsage: async () => ({ success: true })
+    }
+    const contextManager = {
+        init: async () => {},
+        acquireLock: async () => ({ release: noop }),
+        getConversationId: (u, g) => (g ? `group:${g}` : `user:${u}`),
+        getContextHistory: async (...args) => {
+            selectedReads.push(args)
+            return structuredClone(state.history)
+        },
+        getIsolationMode: () => ({ groupUserIsolation: false }),
+        buildLabeledContext: value =>
+            ContextManager.prototype.buildLabeledContext.call(ContextManager.prototype, value),
+        addUserLabelToContent: (...args) => ContextManager.prototype.addUserLabelToContent(...args),
+        recordRequest: () => 1,
+        updateContext: async () => {},
+        checkAutoEnd: async () => ({ shouldEnd: false })
+    }
+    const preset = { id: 'default', tools: { enableBuiltinTools: true } }
+    const { chatService } = load(
+        'src/services/llm/ChatService.js',
+        ['chatService'],
+        {
+            chatLogger: quiet,
+            config,
+            contextManager,
+            LlmService,
+            channelManager,
+            PromptCacheService,
+            ...memoryAssembly,
+            memoryManager,
+            delegateRequest: args => {
+                resolverStates.push({
+                    base: args.requestOptions.systemOverride,
+                    resolved: args.resolveChannelPrompt(channel).systemPrompt,
+                    alternate: args.resolveChannelPrompt({
+                        systemPromptConfig: { mode: 'inherit', suffix: 'ALTERNATE_SUFFIX' }
+                    }).systemPrompt
+                })
+                return delegateRequest(args)
+            },
+            buildGroupEnvironmentPrompt,
+            AUTO_CLEAN_NOTICE: '',
+            imageService: {},
+            historyManager,
+            presetManager: {
+                init: async () => {},
+                get: id => (id === 'default' ? preset : undefined),
+                isContextCleared: () => false,
+                buildSystemPrompt: () => state.systemPrompt,
+                replaceVariables: value => value
+            },
+            getScopeManager: () => scope,
+            databaseService: { initialized: true },
+            setToolContext: noop,
+            getAllTools: async () => tools,
+            applySkillToolConstraints: value => value,
+            resolveToolPermission: () => 'user',
+            getSkillToolConstraints: () => ({}),
+            resolveConfiguredThinkingOptions: () => ({}),
+            resolveConfiguredToolChoice: () => (tools.length ? { type: 'auto' } : { type: 'none' }),
+            resolveTemperature: () => ({ temperature: 0.7, source: 'fixture' }),
+            resolveChannelSystemPrompt,
+            parsePersonalTagDefinitions: prompt =>
+                prompt.includes('TAG_DEFINITION') ? new Map([['tag', {}]]) : new Map(),
+            buildPersonalTagContext: () => state.tag,
+            parsePersonalTagChanges: text => ({ text, changes: [] }),
+            enforceMaxCharacters: noop,
+            statsService: { recordApiCall: async () => {} },
+            global: { chatAiSkillsLoader: { getSkillDocumentInstructions: () => state.skill } },
+            __testImport: async name => {
+                assert.equal(name, '../storage/KnowledgeService.js')
+                return { knowledgeService: { init: async () => {}, buildKnowledgePrompt: () => state.knowledge } }
+            }
+        },
+        source =>
+            source.replace(
+                "await import('../storage/KnowledgeService.js')",
+                "await __testImport('../storage/KnowledgeService.js')"
+            )
+    )
+    return {
+        root: root.pathname,
+        state,
+        settings,
+        channel,
+        wires,
+        saves,
+        reads,
+        selectedReads,
+        finalOptions,
+        logs,
+        resolverStates,
+        realClient,
+        SendMessageOption,
+        safety,
+        response,
+        logService,
+        async send(extras = {}) {
+            return chatService.sendMessage({
+                userId: 'fixture-user',
+                groupId: 'fixture-group',
+                event: event('SENDER_A'),
+                model: 'fixture-model',
+                message: 'CURRENT',
+                disableTools: tools.length === 0,
+                skipStats: true,
+                maxTokens: 256,
+                ...extras
+            })
+        }
+    }
+}
+
+export function event(sender) {
+    return {
+        user_id: sender,
+        group_id: 'fixture-group',
+        group_name: 'Fixture Group',
+        sender: { card: sender },
+        bot: {}
+    }
+}
+export function text(item) {
+    return (item?.content || []).map(part => part.text || '').join('')
+}
+export function system(payload) {
+    return (
+        payload.input
+            .filter(item => ['system', 'developer'].includes(item.role))
+            .map(text)
+            .join('\n') + (payload.instructions || '')
+    )
+}
+export function background(payload) {
+    return payload.input.filter(item => item.role === 'user' && text(item).startsWith('【本轮群聊背景】'))
+}
+export function user(text) {
+    return { role: 'user', content: [{ type: 'text', text }] }
+}
