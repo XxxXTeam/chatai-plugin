@@ -1,6 +1,6 @@
 /**
  * @fileoverview prompt 缓存键服务与分钟粒度时间变量的稳定性测试
- * 覆盖：缓存键格式/轮换/清除、noteUsage 语义三分支、分钟时间格式化与替换链路
+ * 覆盖：缓存键格式/稳定复用/显式清除、noteUsage 语义三分支、分钟时间格式化与替换链路
  */
 
 import assert from 'node:assert/strict'
@@ -62,22 +62,22 @@ test('noteUsage 命中无效化前持续返回 hit', () => {
     assert.equal(result, 'hit', '只读无写为命中')
 })
 
-test('noteUsage miss 后活跃键轮换', () => {
+test('noteUsage 增量读写为 hit 且保留活跃键', () => {
     const channelId = `chan-${randomId()}`
     const beforeKey = getPromptCacheKey(channelId)
     const result = noteUsage(channelId, { cacheReadTokens: 100, cacheCreationTokens: 50 })
-    assert.equal(result, 'miss', '同时读写视为旧键被淘汰的 miss')
+    assert.equal(result, 'hit', '读旧前缀和增量写入是正常命中')
     const afterKey = getPromptCacheKey(channelId)
-    assert.notEqual(afterKey, beforeKey, '轮换后活跃键应变化')
+    assert.equal(afterKey, beforeKey, '正常增量写入不能更换路由键')
     assert.match(afterKey, KEY_PATTERN, '新键格式合规')
 })
 
-test('noteUsage 首次写同样轮换', () => {
+test('noteUsage 首次写保留原键供后续请求读取', () => {
     const channelId = `chan-${randomId()}`
     const beforeKey = getPromptCacheKey(channelId)
     const result = noteUsage(channelId, { cacheReadTokens: 0, cacheCreationTokens: 20 })
     assert.equal(result, 'miss', '首次写或旧键失效为 miss')
-    assert.notEqual(getPromptCacheKey(channelId), beforeKey, '轮换后键应变化')
+    assert.equal(getPromptCacheKey(channelId), beforeKey, '首次写后必须保留原键')
 })
 
 test('noteUsage 读写均为零或 usage 为空返回 none 且键不变', () => {
