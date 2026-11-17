@@ -1,0 +1,252 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import vm from 'node:vm'
+import crypto from 'node:crypto'
+import test from 'node:test'
+
+const root = new URL('../', import.meta.url)
+const quiet = { debug() {}, info() {}, warn() {}, error() {}, mark() {} }
+const noop = () => {}
+function load(file, names, bindings) {
+    const source = fs
+        .readFileSync(new URL(file, root), 'utf8')
+        .replace(/^import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '')
+        .replace(/^import\s+['"][^'"]+['"]\s*$/gm, '')
+        .replace(/^export\s+(?=class |const |function |async function )/gm, '')
+        .replace(/^export default[^\n]*$/gm, '')
+    const context = vm.createContext({
+        crypto,
+        structuredClone,
+        setTimeout,
+        clearTimeout,
+        console: quiet,
+        global: {},
+        ...bindings
+    })
+    new vm.Script(source + '\n;globalThis.result={' + names.join(',') + '}', {
+        filename: file,
+        importModuleDynamically() {
+            throw new Error('unexpected dynamic import; production IO must remain isolated')
+        }
+    }).runInContext(context)
+    return context.result
+}
+
+// Real ChatService -> real LlmDelegator -> key service -> Responses converter -> ChatService.noteUsage.
+// Only environment, history/config persistence and provider transport are injected. No live imports or database writes.
+export function createCacheRoundTripFixture({
+    provider,
+    systemPrompt = 'STABLE_SYSTEM',
+    model = 'fixture-model'
+} = {}) {
+    const settings = {
+        'llm.defaultModel': model,
+        'llm.defaultChatPresetId': 'default',
+        'llm.fallback': { enabled: false, models: [], maxRetries: 1, emptyRetries: 0 },
+        'context.autoContext.maxHistoryMessages': 3,
+        'context.groupContextSharing': true,
+        'memory.enabled': false
+    }
+    const config = { get: key => settings[key] }
+    const { PromptCacheService } = load('src/services/llm/PromptCacheService.js', ['PromptCacheService'], {
+        chatLogger: quiet
+    })
+    const { OpenAIClient } = load('src/core/adapters/openai/OpenAIClient.js', ['OpenAIClient'], {
+        chatLogger: quiet,
+        AbstractClient: class {}
+    })
+    const converter = Object.create(OpenAIClient.prototype)
+    converter.options = {}
+    const channel = {
+        id: 'round-trip-fixture',
+        name: 'Round trip fixture',
+        adapterType: 'openai',
+        models: [model],
+        enabled: true,
+        baseUrl: 'http://127.0.0.1',
+        advanced: { llm: {}, streaming: {} }
+    }
+    const calls = []
+    const client = {
+        options: { keyIndex: 0 },
+        tools: [],
+        setOnMessageWithToolCall: noop,
+        async sendMessage(message, options) {
+            const payload = converter.buildResponsesPayload({
+                model: options.model,
+                messages: [
+                    { role: 'system', content: options.systemOverride },
+                    { role: message.role, content: message.content }
+                ],
+                stream: options.stream === true,
+                max_tokens: options.maxToken,
+                prompt_cache_key: options.promptCacheKey
+            })
+            const captured = { payload: structuredClone(payload) }
+            calls.push(captured)
+            const data = await provider(payload, calls.length - 1)
+            let converted
+            if (payload.stream) {
+                async function* events() {
+                    yield { type: 'response.output_text.delta', delta: 'OK' }
+                    yield { type: 'response.completed', response: data }
+                }
+                converted = await converter.collectResponsesStream(events())
+            } else converted = converter.responsesOutputToChatCompletion(data)
+            captured.usage = structuredClone(converted.usage)
+            return {
+                contents: [{ type: 'text', text: converted.choices[0].message.content || 'OK' }],
+                usage: converted.usage,
+                model: converted.model
+            }
+        }
+    }
+    const channelManager = {
+        channels: new Map([[channel.id, channel]]),
+        init: async () => {},
+        getBestChannel: () => channel,
+        getChannelKey: () => ({ key: 'fixture-key', keyIndex: 0 }),
+        getActualModel: () => ({ actualModel: model, mapped: false }),
+        startRequest: noop,
+        endRequest: noop,
+        reportUsage: noop,
+        reportSuccess: noop,
+        resetChannelError: noop
+    }
+    const LlmService = { getModel: () => model, createClient: async () => client }
+    const { delegateRequest } = load('src/services/llm/LlmDelegator.js', ['delegateRequest'], {
+        chatLogger: quiet,
+        config,
+        channelManager,
+        LlmService,
+        PromptCacheService,
+        computeDelay: () => 0,
+        classifyRetryError: () => ({ type: 'fatal' }),
+        expectRetryable: () => false,
+        pickChannelRetryPolicy: () => ({})
+    })
+    const scope = {
+        init: async () => {},
+        checkUsageLimit: async () => ({ allowed: true }),
+        isGlobalModelForbidden: async () => false,
+        getGroupChannelConfig: async () => null,
+        getEffectiveSettings: async () => ({}),
+        getIndependentPrompt: async (_g, _u, prompt) => ({ prompt }),
+        incrementUsage: async () => ({ success: true })
+    }
+    const contextManager = {
+        init: async () => {},
+        acquireLock: async () => ({ release: noop }),
+        getConversationId: (u, g) => (g ? `group:${g}` : `user:${u}`),
+        getContextHistory: async () => [],
+        getIsolationMode: () => ({ groupUserIsolation: false }),
+        buildLabeledContext: value => value,
+        addUserLabelToContent: value => value,
+        recordRequest: () => 1,
+        updateContext: async () => {},
+        checkAutoEnd: async () => ({ shouldEnd: false })
+    }
+    const preset = { id: 'default', systemPrompt, tools: { enableBuiltinTools: false } }
+    const { chatService } = load('src/services/llm/ChatService.js', ['chatService'], {
+        chatLogger: quiet,
+        config,
+        contextManager,
+        LlmService,
+        channelManager,
+        delegateRequest,
+        PromptCacheService,
+        buildGroupEnvironmentPrompt: () => '',
+        AUTO_CLEAN_NOTICE: '',
+        imageService: {},
+        historyManager: {},
+        presetManager: {
+            init: async () => {},
+            get: () => preset,
+            isContextCleared: () => false,
+            buildSystemPrompt: () => systemPrompt,
+            replaceVariables: value => value
+        },
+        getScopeManager: () => scope,
+        databaseService: { initialized: true },
+        setToolContext: noop,
+        resolveToolPermission: () => 'user',
+        getSkillToolConstraints: () => ({}),
+        resolveConfiguredThinkingOptions: () => ({}),
+        resolveConfiguredToolChoice: () => ({ type: 'none' }),
+        resolveTemperature: () => ({ temperature: 0.7, source: 'fixture' }),
+        resolveChannelSystemPrompt: value => ({ systemPrompt: value }),
+        parsePersonalTagDefinitions: () => new Map(),
+        enforceMaxCharacters: noop,
+        statsService: { recordApiCall: async () => {} }
+    })
+    return {
+        calls,
+        PromptCacheService,
+        channelId: channel.id,
+        async send({ stream = false, message = 'CURRENT' } = {}) {
+            const result = await chatService.sendMessage({
+                userId: 'fixture-user',
+                groupId: 'fixture-group',
+                event: { user_id: 'fixture-user', group_id: 'fixture-group', sender: { card: 'Fixture' }, bot: {} },
+                model,
+                message,
+                stream,
+                disableTools: true,
+                skipStats: true,
+                maxTokens: 256
+            })
+            calls.at(-1).keyAfterUsage = PromptCacheService.getPromptCacheKey(channel.id)
+            return result
+        }
+    }
+}
+
+if (!process.env.CHATAI_CACHE_PROBE_ONLY) {
+    for (const stream of [false, true]) {
+        test(`real chat/delegator round trip keeps the key through first and incremental TTL writes (stream=${stream})`, async () => {
+            const cache = new Map()
+            const fixture = createCacheRoundTripFixture({
+                provider: async payload => {
+                    const before = cache.get(payload.prompt_cache_key) || 0
+                    const write = before ? 100 : 10000
+                    cache.set(payload.prompt_cache_key, before + write)
+                    return {
+                        id: 'fixture-response',
+                        model: 'fixture-model',
+                        status: 'completed',
+                        output: [{ type: 'message', content: [{ type: 'output_text', text: 'OK' }] }],
+                        usage: {
+                            input_tokens: before + write + 3,
+                            output_tokens: 1,
+                            input_tokens_details: {
+                                cached_tokens: before,
+                                cache_write_tokens_details: { ttl_30m_tokens: write, ttl_12h_tokens: 0 }
+                            }
+                        }
+                    }
+                }
+            })
+            for (let i = 0; i < 3; i++) await fixture.send({ stream })
+            const keys = fixture.calls.map(c => c.payload.prompt_cache_key)
+            assert.equal(new Set(keys).size, 1, 'production get-key/send/noteUsage flow must preserve one key')
+            assert.deepEqual(
+                fixture.calls.map(c => c.usage.cacheReadTokens),
+                [0, 10000, 10100]
+            )
+            assert.deepEqual(
+                fixture.calls.map(c => c.usage.cacheWriteTokens),
+                [10000, 100, 100]
+            )
+            assert.ok(fixture.calls.every(c => c.keyAfterUsage === c.payload.prompt_cache_key))
+            fixture.PromptCacheService.clearChannel(fixture.channelId)
+            await fixture.send({ stream })
+            assert.notEqual(
+                fixture.calls[3].payload.prompt_cache_key,
+                keys[0],
+                'explicit invalidation must create a new key'
+            )
+            assert.equal(fixture.calls[3].usage.cacheReadTokens, 0)
+            assert.equal(fixture.calls[3].usage.cacheWriteTokens, 10000)
+        })
+    }
+}

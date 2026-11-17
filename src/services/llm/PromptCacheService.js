@@ -89,32 +89,19 @@ export function clearChannel(channelId) {
 }
 
 /**
- * 轮换渠道的缓存键（生成新键并记录）。
- * @param {string} channelId - 渠道标识（内部统一 String 化）
- * @returns {string} 新生成并已激活的缓存键
- */
-function rotate(channelId) {
-    const id = String(channelId)
-    const key = buildPromptCacheKey(id)
-    activeCacheKeys.set(id, key)
-    logger.debug(`[PromptCacheService] 轮换渠道 ${id} 的缓存键: ${key}`)
-    return key
-}
-
-/**
  * 根据响应 usage 感知缓存命中语义并维护活跃键。
  * usage 字段名以 OpenAIClient.normalizeOpenAIUsage 的真实导出为准：
  * cacheReadTokens / cache_read_input_tokens / cachedTokens（读）、
  * cacheCreationTokens / cache_creation_input_tokens / cacheWriteTokens（写）。
  *
  * 语义：
- * - 读 > 0 且写 === 0 → 'hit'（命中既有缓存，无操作）
- * - 读 > 0 且写 > 0 → 'miss'（旧键已被服务商淘汰、本次为新写，轮换新键）
- * - 读 === 0 且写 > 0 → 'miss'（首次写或旧键失效，同样轮换）
+ * - 读 > 0 → 'hit'（允许同时增量写入，保留当前键）
+ * - 读 === 0 且写 > 0 → 'miss'（首次写或前缀变化，保留当前键供后续复用）
  * - 读写均为 0 或 usage 为 null/undefined → 'none'（无操作）
+ * usage 无法证明路由键失效；仅显式 clearChannel 后重建键。
  * @param {string} channelId - 渠道标识（内部统一 String 化）
  * @param {Object|null|undefined} usage - 上游归一化后的 usage 对象
- * @returns {'hit'|'miss'|'evicted'|'none'} 感知结论
+ * @returns {'hit'|'miss'|'none'} 感知结论
  */
 /**
  * 取候选值中首个正数，忽略 0 / undefined / 非数字。
@@ -149,15 +136,10 @@ export function noteUsage(channelId, usage) {
         usage?.prompt_tokens_details?.cache_creation_tokens,
         usage?.input_tokens_details?.cache_creation_tokens
     )
-    if (cacheReadTokens > 0 && cacheCreationTokens === 0) {
+    if (cacheReadTokens > 0) {
         return 'hit'
     }
-    if (cacheReadTokens > 0 && cacheCreationTokens > 0) {
-        rotate(channelId)
-        return 'miss'
-    }
-    if (cacheReadTokens === 0 && cacheCreationTokens > 0) {
-        rotate(channelId)
+    if (cacheCreationTokens > 0) {
         return 'miss'
     }
     return 'none'

@@ -107,7 +107,12 @@ export function normalizeOpenAIUsage(usage = {}) {
         usage.cache_creation_input_tokens,
         usage.cacheWriteTokens,
         usage.cacheCreationTokens,
-        usage.cache_creation_tokens
+        usage.cache_creation_tokens,
+        // Some relays report cache writes only as TTL buckets. Fall back without double-counting aggregates.
+        pickPositive(promptDetails.cache_write_tokens_details?.ttl_30m_tokens) +
+            pickPositive(promptDetails.cache_write_tokens_details?.ttl_12h_tokens),
+        pickPositive(inputDetails.cache_write_tokens_details?.ttl_30m_tokens) +
+            pickPositive(inputDetails.cache_write_tokens_details?.ttl_12h_tokens)
     )
     const reasoningTokens = pickPositive(
         completionDetails.reasoning_tokens,
