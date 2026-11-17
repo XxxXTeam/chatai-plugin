@@ -11,6 +11,8 @@
  * @property {string} [systemOverride]
  * @property {Object} [systemPromptConfig]
  * @property {boolean} [disableHistoryRead]
+ * @property {HistoryMessage[]} [transientContextMessages] - 内部：每次请求置于历史前的临时背景，不持久化、不透传为 provider 顶层参数；create/工具续传保留
+ * @property {boolean} [bymCacheTrace] - 内部：仅 BYM 的最终 Responses 脱敏指纹开关，不透传 provider
  * @property {boolean} [disableHistorySave]
  * @property {string} [conversationId]
  * @property {string} [parentMessageId]

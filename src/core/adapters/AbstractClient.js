@@ -1944,11 +1944,16 @@ export class AbstractClient {
      * 主要的发送消息方法
      * @param {UserMessage | undefined} message
      * @param {SendMessageOption | Partial<SendMessageOption>} options
+     * @param {{conversationId: string, message: UserMessage}} [requestAnchor] - 仅内部工具递归传递，不写入 options 或历史
      * @returns {Promise<ModelResponse>}
      */
-    async sendMessage(message, options) {
+    async sendMessage(message, options, requestAnchor) {
         const debug = this.context.chaite?.getGlobalConfig?.()?.getDebug()
         options = SendMessageOption.create(options)
+        const hasTransientContext =
+            Array.isArray(options.transientContextMessages) && options.transientContextMessages.length > 0
+        // 新消息开始新的请求；锚点只活在这次递归调用栈，不随 options 复用。
+        if (message !== undefined) requestAnchor = undefined
         if (options.toolChoice === undefined && this.options.toolChoice !== undefined) {
             options.toolChoice = this.options.toolChoice
         }
@@ -1973,6 +1978,22 @@ export class AbstractClient {
                     options.historyLimit
                 )
             }
+            // 仍按原 parent/limit 读历史；仅在本轮原始提问被裁掉时补回完整快照。
+            // 放在工具历史之前，不在 call/results 中间插入 user，也不重复保存。
+            if (
+                hasTransientContext &&
+                message === undefined &&
+                requestAnchor &&
+                requestAnchor.conversationId === options.conversationId &&
+                !histories.some(item => item.id === requestAnchor.message.id)
+            ) {
+                histories = [structuredClone(requestAnchor.message), ...histories]
+            }
+            // 每次请求（包括工具续传）重建临时背景。放在历史之前，绝不拆开
+            // assistant toolCalls 与紧接的 tool results，也不进入下方 saveHistory。
+            if (hasTransientContext) {
+                histories = [...structuredClone(options.transientContextMessages), ...histories]
+            }
             this.context.setHistoryMessages(histories)
 
             if (!options.conversationId) {
@@ -1991,6 +2012,12 @@ export class AbstractClient {
 
                 if (!this.isEffectivelyEmptyMessage(thisRequestMsg)) {
                     histories.push(thisRequestMsg)
+                    if (hasTransientContext && thisRequestMsg.role === 'user') {
+                        requestAnchor = {
+                            conversationId: options.conversationId,
+                            message: structuredClone(thisRequestMsg)
+                        }
+                    }
                 } else if (debug) {
                     this.logger.debug('skip sending empty user message to model')
                 }
@@ -1999,7 +2026,12 @@ export class AbstractClient {
             const requestHistories = this.applyTextOnlyFilter(histories)
             this.context.setHistoryMessages(requestHistories)
 
-            const modelResponse = await this._sendMessage(requestHistories, apiKey, options)
+            // 临时背景路径保护原始提问/已选历史与锚点，避免 adapter 原地预处理污染。
+            const modelResponse = await this._sendMessage(
+                hasTransientContext ? structuredClone(requestHistories) : requestHistories,
+                apiKey,
+                options
+            )
 
             // 保存用户请求
             if (thisRequestMsg && this.shouldPersistHistory(thisRequestMsg)) {
@@ -2103,7 +2135,7 @@ export class AbstractClient {
                 }
 
                 // 递归继续对话
-                return await this.sendMessage(undefined, options)
+                return await this.sendMessage(undefined, options, requestAnchor)
             }
 
             // 无工具调用，重置追踪状态

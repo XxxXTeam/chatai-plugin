@@ -14,6 +14,7 @@ import './converter.js'
 import { proxyService } from '../../../services/proxy/ProxyService.js'
 import { logService } from '../../../services/stats/LogService.js'
 import { requestTemplateService } from '../../../services/proxy/RequestTemplateService.js'
+import { traceBymResponsesPayload } from '../../../services/llm/BymPromptCacheTrace.js'
 import { statsService } from '../../../services/stats/StatsService.js'
 import { attachToolMetadata, mergeToolDefinitions, resolveToolChoice } from '../tooling.js'
 
@@ -1730,6 +1731,7 @@ export class OpenAIClient extends AbstractClient {
             let response
             if (useResponsesApi) {
                 const responsesPayload = this.buildResponsesPayload(requestPayload, options)
+                traceBymResponsesPayload(responsesPayload, options)
                 if (this.shouldUseExperimentalOpenAIWs(options)) {
                     try {
                         response = await this.createResponsesViaSdkWebSocket(client, responsesPayload, options)
@@ -2188,6 +2190,7 @@ export class OpenAIClient extends AbstractClient {
                 delete requestPayload.stream_options
                 const responsesPayload = this.buildResponsesPayload(requestPayload, { ...options, stream: true })
                 responsesPayload.stream = true
+                traceBymResponsesPayload(responsesPayload, options)
                 stream = await client.responses.create(responsesPayload)
             } else {
                 requestPayload.messages = normalizeChatCompletionMessages(requestPayload.messages)
