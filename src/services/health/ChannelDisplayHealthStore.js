@@ -8,6 +8,8 @@ const MAX_RESULTS_PER_CHANNEL = 10000
 const MAX_CHANNEL_ID_LENGTH = 256
 const MAX_MODEL_ID_LENGTH = 512
 const MAX_HEALTH_RUN_ID_LENGTH = 64
+// Client clocks may lead the server by at most five minutes for evidence ordering.
+const MAX_FUTURE_RUN_SKEW_MS = 5 * 60 * 1000
 const FLUSH_DELAY_MS = 1000
 const SORTABLE_RUN_ID = /^([0-9a-z]{1,11})-([0-9a-f]{16})$/i
 const FRONTEND_SORTABLE_RUN_ID = /^h-([0-9a-z]{1,10})-([0-9a-z]{1,8})-([0-9a-z]{1,8})$/i
@@ -126,6 +128,11 @@ function runOrder(runId) {
 
 function runIssuedAt(runId) {
     return runOrder(runId)?.issuedAt ?? -1
+}
+
+function runIsTooFarInFuture(runId, now) {
+    const issuedAt = runIssuedAt(runId)
+    return issuedAt >= 0 && issuedAt > now + MAX_FUTURE_RUN_SKEW_MS
 }
 
 let lastGeneratedAt = 0
@@ -459,17 +466,28 @@ export class ChannelDisplayHealthStore {
         if (healthRunId !== undefined && !isValidHealthRunId(healthRunId)) {
             throw new TypeError('healthRunId must be a bounded safe run ID')
         }
-        const runId = healthRunId === undefined ? createHealthRunId(this.now()) : healthRunId
+        const now = this.now()
+        const runId = healthRunId === undefined ? createHealthRunId(now) : healthRunId
         const runAt = runIssuedAt(runId)
         const incomingOrder = runOrder(runId)
         const entry = this._entryForChannel(channel)
-        if (!entry.latestRunId && entry.evidenceRunId) {
+        const configured = getConfiguredModelSet(channel)
+
+        // Recover persisted/in-memory ownership from a client clock beyond the finite skew window.
+        // Keep prior results until this replacement run records its first real result.
+        if (entry.latestRunId && runIsTooFarInFuture(entry.latestRunId, now)) {
+            entry.latestRunId = null
+            entry.latestRunAt = -1
+            entry.latestTaskByModel.clear()
+        }
+        if (!entry.latestRunId && entry.evidenceRunId && !runIsTooFarInFuture(entry.evidenceRunId, now)) {
             entry.latestRunId = entry.evidenceRunId
             entry.latestRunAt = runIssuedAt(entry.evidenceRunId)
         }
 
-        let accepted = true
-        if (entry.latestRunId) {
+        // A skewed display ID suppresses only evidence ownership, not the real test request.
+        let accepted = !runIsTooFarInFuture(runId, now)
+        if (accepted && entry.latestRunId) {
             if (runId === entry.latestRunId || entry.seenRunIds.has(runId)) {
                 accepted = runId === entry.latestRunId
             } else {
@@ -489,7 +507,7 @@ export class ChannelDisplayHealthStore {
                     entry.latestTaskByModel.clear()
                 }
             }
-        } else {
+        } else if (accepted) {
             entry.latestRunId = runId
             entry.latestRunAt = runAt
         }
@@ -505,6 +523,7 @@ export class ChannelDisplayHealthStore {
                 if (!accepted || entry.latestRunId !== runId || typeof model !== 'string') return null
                 const normalizedModel = model.trim()
                 if (!normalizedModel || normalizedModel.length > MAX_MODEL_ID_LENGTH) return null
+                if (!configured.hasWildcard && !configured.models.includes(normalizedModel)) return null
                 const sequence = ++this.taskSequence
                 entry.latestTaskByModel.set(normalizedModel, sequence)
                 return { model: normalizedModel, sequence, runId, signature: entry.signature }

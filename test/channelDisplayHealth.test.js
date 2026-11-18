@@ -242,6 +242,142 @@ test('a first-seen older frontend run cannot replace a newer run', async () => {
     })
 })
 
+test('a future run beyond the five-minute skew cannot take evidence ownership', async () => {
+    const now = 1_700_000_000_000
+    const store = new ChannelDisplayHealthStore({
+        getFilePath: () => '/offline/channel-display-health.json',
+        io: memoryIo(),
+        now: () => now,
+        scheduleFlush: () => null
+    })
+    const ch = channel()
+    const previousRunId = `h-${(now - 100).toString(36)}-ffff0000-1`
+    const futureRunId = `h-${(now + 5 * 60 * 1000 + 1).toString(36)}-ffff0000-1`
+    const nextRunId = `h-${now.toString(36)}-ffff0000-1`
+    const withinSkewRun = await store.beginHealthRun(
+        channel({ id: 'within-skew-channel' }),
+        `h-${(now + 5 * 60 * 1000).toString(36)}-ffff0000-1`
+    )
+    assert.equal(withinSkewRun.accepted, true)
+    assert.equal(
+        await store.recordTestResult(ch, {
+            healthRunId: previousRunId,
+            model: 'm1',
+            success: true,
+            completedAt: now - 100
+        }),
+        true
+    )
+
+    const futureRun = await store.beginHealthRun(ch, futureRunId)
+    assert.equal(futureRun.accepted, false)
+    assert.equal(futureRun.beginModel('m2'), null)
+    assert.equal(await store.recordTestResult(ch, { healthRunId: futureRunId, model: 'm2', success: false }), false)
+    assert.deepEqual((await store.getDisplayHealth(ch)).test, {
+        passed: 1,
+        failed: 0,
+        total: 2,
+        tested: 1,
+        hasWildcard: false,
+        fullCoverage: false,
+        at: now - 100
+    })
+
+    const normalRun = await store.beginHealthRun(ch, nextRunId)
+    assert.equal(normalRun.accepted, true)
+    const ticket = normalRun.beginModel('m2')
+    assert.ok(ticket)
+    assert.equal(normalRun.recordResult(ticket, { success: false, completedAt: now }), true)
+})
+
+test('persisted far-future evidence does not block a normal run after restart', async () => {
+    const now = 1_700_000_000_000
+    const ch = channel()
+    const futureRunId = `h-${(now + 24 * 60 * 60 * 1000).toString(36)}-ffff0000-1`
+    const io = memoryIo({
+        version: 1,
+        channels: {
+            [ch.id]: {
+                signature: getChannelConfigSignature(ch),
+                evidenceRunId: futureRunId,
+                runHistory: [futureRunId],
+                results: { m1: { passed: true, at: now - 1000 } },
+                lastSuccessAt: null
+            }
+        }
+    })
+    const store = new ChannelDisplayHealthStore({
+        getFilePath: () => '/offline/channel-display-health.json',
+        io,
+        now: () => now,
+        scheduleFlush: () => null
+    })
+
+    const normalRun = await store.beginHealthRun(ch, `h-${now.toString(36)}-ffff0000-1`)
+    assert.equal(normalRun.accepted, true)
+    const ticket = normalRun.beginModel('m2')
+    assert.ok(ticket)
+    assert.equal(normalRun.recordResult(ticket, { success: true, completedAt: now }), true)
+    assert.deepEqual((await store.getDisplayHealth(ch)).test, {
+        passed: 1,
+        failed: 0,
+        total: 2,
+        tested: 1,
+        hasWildcard: false,
+        fullCoverage: false,
+        at: now
+    })
+})
+
+test('unconfigured models cannot replace evidence, while wildcard models remain recordable', async () => {
+    const store = new ChannelDisplayHealthStore({
+        getFilePath: () => '/offline/channel-display-health.json',
+        io: memoryIo(),
+        now: () => 2000,
+        scheduleFlush: () => null
+    })
+    const ch = channel()
+    await store.recordTestResult(ch, {
+        healthRunId: 'h-mj-ffff0000-1',
+        model: 'm1',
+        success: true,
+        completedAt: 1999
+    })
+
+    const nextRun = await store.beginHealthRun(ch, 'h-mj-ffff0000-2')
+    assert.equal(nextRun.beginModel('not-configured'), null)
+    assert.equal(nextRun.recordResult(null, { success: false, completedAt: 2000 }), false)
+    assert.deepEqual((await store.getDisplayHealth(ch)).test, {
+        passed: 1,
+        failed: 0,
+        total: 2,
+        tested: 1,
+        hasWildcard: false,
+        fullCoverage: false,
+        at: 1999
+    })
+
+    const wildcard = channel({ id: 'wildcard-channel', models: ['m1', '*'] })
+    assert.equal(
+        await store.recordTestResult(wildcard, {
+            healthRunId: 'h-mj-ffff0000-1',
+            model: 'provider-dynamic-model',
+            success: true,
+            completedAt: 2000
+        }),
+        true
+    )
+    assert.deepEqual((await store.getDisplayHealth(wildcard)).test, {
+        passed: 1,
+        failed: 0,
+        total: 1,
+        tested: 1,
+        hasWildcard: true,
+        fullCoverage: false,
+        at: 2000
+    })
+})
+
 test('corrupt persisted state never gets overwritten by a later health result', async () => {
     let writes = 0
     const store = new ChannelDisplayHealthStore({

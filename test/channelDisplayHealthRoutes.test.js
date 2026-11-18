@@ -5,7 +5,11 @@ import path from 'node:path'
 import test from 'node:test'
 import vm from 'node:vm'
 import express from 'express'
-import { isRealDelegateSuccessSource } from '../src/services/health/ChannelDisplayHealthStore.js'
+import {
+    ChannelDisplayHealthStore,
+    isRealDelegateSuccessSource,
+    isValidHealthRunId
+} from '../src/services/health/ChannelDisplayHealthStore.js'
 
 const sourceRoot = path.resolve('src/services/routes')
 const quietLogger = { info() {}, warn() {}, error() {}, debug() {} }
@@ -14,8 +18,7 @@ function createHealthStore() {
     const calls = { reads: [], runs: [], results: [], successes: [], invalidations: [], deletions: [], prunes: [] }
     return {
         calls,
-        isValidRunId: id =>
-            typeof id === 'string' && /^[0-9a-z]{1,10}-[A-Za-z0-9_-]{1,40}$/.test(id) && id.length <= 64,
+        isValidRunId: isValidHealthRunId,
         async getDisplayHealth(channel) {
             calls.reads.push(channel.id)
             return { test: null, lastSuccessAt: null }
@@ -238,11 +241,11 @@ test('GET /api/channels/list adds displayHealth without changing channel state',
 test('single-model and non-stream batch results are recorded by channel, model and supplied run', async t => {
     const fixture = channelRouteFixture(t)
     const request = await serve(t, fixture.router, '/api/channels')
-    const single = await request('/test-model', { channelId: 'chan-a', model: 'm1', healthRunId: 'm2-single' })
+    const single = await request('/test-model', { channelId: 'chan-a', model: 'm1', healthRunId: 'h-mj-ffff0000-1' })
     const batch = await request('/batch-test', {
         channelId: 'chan-a',
         models: ['m1', 'm2'],
-        healthRunId: 'm3-batch',
+        healthRunId: 'h-mj-ffff0000-2',
         concurrency: 2
     })
 
@@ -256,9 +259,9 @@ test('single-model and non-stream batch results are recorded by channel, model a
             success
         })),
         [
-            { channelId: 'chan-a', healthRunId: 'm2-single', model: 'm1', success: true },
-            { channelId: 'chan-a', healthRunId: 'm3-batch', model: 'm1', success: true },
-            { channelId: 'chan-a', healthRunId: 'm3-batch', model: 'm2', success: true }
+            { channelId: 'chan-a', healthRunId: 'h-mj-ffff0000-1', model: 'm1', success: true },
+            { channelId: 'chan-a', healthRunId: 'h-mj-ffff0000-2', model: 'm1', success: true },
+            { channelId: 'chan-a', healthRunId: 'h-mj-ffff0000-2', model: 'm2', success: true }
         ]
     )
     assert.equal(fixture.statsCalls.filter(call => call.source === 'channel-batch-test').length, 0)
@@ -273,16 +276,76 @@ test('invalid healthRunId is rejected before dispatch', async t => {
     assert.equal(fixture.healthStore.calls.runs.length, 0)
 })
 
+test('a future display report ID does not block the actual channel test request', async t => {
+    let dispatched = 0
+    const fixture = channelRouteFixture(t, {
+        delegate: async ({ initialModel, initialChannel }) => {
+            dispatched++
+            return {
+                response: { contents: [{ type: 'text', text: `ok:${initialModel}` }] },
+                usedChannel: initialChannel
+            }
+        }
+    })
+    fixture.healthStore.beginHealthRun = async (_channel, healthRunId) => ({
+        accepted: false,
+        healthRunId,
+        beginModel: () => null,
+        recordResult: () => false
+    })
+    const request = await serve(t, fixture.router, '/api/channels')
+    const futureHealthRunId = `h-${(Date.now() + 24 * 60 * 60 * 1000).toString(36)}-ffff0000-1`
+    assert.equal(isValidHealthRunId(futureHealthRunId), true)
+    const response = await request('/test-model', {
+        channelId: 'chan-a',
+        model: 'm1',
+        healthRunId: futureHealthRunId
+    })
+
+    assert.equal(response.status, 200)
+    assert.equal(dispatched, 1)
+})
+
+test('an unconfigured model still dispatches when no health ticket is issued', async t => {
+    let dispatched = 0
+    const fixture = channelRouteFixture(t, {
+        delegate: async ({ initialModel, initialChannel }) => {
+            dispatched++
+            return {
+                response: { contents: [{ type: 'text', text: `ok:${initialModel}` }] },
+                usedChannel: initialChannel
+            }
+        }
+    })
+    const store = new ChannelDisplayHealthStore({
+        getFilePath: () => '/offline/channel-display-health.json',
+        io: { read: async () => null, write: async () => undefined },
+        now: Date.now,
+        scheduleFlush: () => null
+    })
+    fixture.healthStore.beginHealthRun = store.beginHealthRun.bind(store)
+    const request = await serve(t, fixture.router, '/api/channels')
+    const response = await request('/test-model', {
+        channelId: 'chan-a',
+        model: 'not-configured',
+        healthRunId: `h-${Date.now().toString(36)}-ffff0000-1`
+    })
+
+    assert.equal(response.status, 200)
+    assert.equal(dispatched, 1)
+    assert.deepEqual(await store.getDisplayHealth(fixture.channels[0]), { test: null, lastSuccessAt: null })
+})
+
 test('channel primary locked test records test outcome but preserves existing status/stat side effects', async t => {
     const channel = makeChannel()
     const fixture = channelRouteFixture(t, { channels: [channel] })
     const request = await serve(t, fixture.router, '/api/channels')
-    const response = await request('/test', { id: 'chan-a', healthRunId: 'm4-primary', models: ['m1'] })
+    const response = await request('/test', { id: 'chan-a', healthRunId: 'h-mj-ffff0000-3', models: ['m1'] })
 
     assert.equal(response.status, 200)
     assert.deepEqual(
         fixture.healthStore.calls.results.map(({ model, success, healthRunId }) => ({ model, success, healthRunId })),
-        [{ model: 'm1', success: true, healthRunId: 'm4-primary' }]
+        [{ model: 'm1', success: true, healthRunId: 'h-mj-ffff0000-3' }]
     )
     assert.equal(channel.status, 'active')
     assert.equal(channel.testedAt > 0, true)
@@ -295,14 +358,14 @@ test('SSE batch records each completed model under the supplied run without real
     const response = await request('/batch-test', {
         channelId: 'chan-a',
         models: ['m1', 'm2'],
-        healthRunId: 'm5-sse',
+        healthRunId: 'h-mj-ffff0000-4',
         clearPrevious: false,
         concurrency: 2
     })
 
     assert.equal(response.status, 200)
     assert.match(response.body, /event: start/)
-    assert.match(response.body, /"healthRunId":"m5-sse"/)
+    assert.match(response.body, /"healthRunId":"h-mj-ffff0000-4"/)
     assert.match(response.body, /event: complete/)
     assert.deepEqual(
         fixture.healthStore.calls.results.map(({ channelId, healthRunId, model, success }) => ({
@@ -312,8 +375,8 @@ test('SSE batch records each completed model under the supplied run without real
             success
         })),
         [
-            { channelId: 'chan-a', healthRunId: 'm5-sse', model: 'm1', success: true },
-            { channelId: 'chan-a', healthRunId: 'm5-sse', model: 'm2', success: true }
+            { channelId: 'chan-a', healthRunId: 'h-mj-ffff0000-4', model: 'm1', success: true },
+            { channelId: 'chan-a', healthRunId: 'h-mj-ffff0000-4', model: 'm2', success: true }
         ]
     )
     assert.deepEqual(fixture.healthStore.calls.successes, [])
@@ -330,7 +393,7 @@ test('batch JSON route preserves repeated model executions and the response tota
     const response = await request('/batch-test', {
         channelId: 'chan-a',
         models: ['m1', 'm1', 'm2'],
-        healthRunId: 'm6-dedup',
+        healthRunId: 'h-mj-ffff0000-5',
         concurrency: 3
     })
     assert.equal(response.status, 200)
