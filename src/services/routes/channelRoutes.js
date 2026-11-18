@@ -8,6 +8,7 @@ import { chatLogger } from '../../core/utils/logger.js'
 import config from '../../../config/config.js'
 import { resolveThinkingOptions } from '../llm/ThinkingOptions.js'
 import { resolveTemperature } from '../llm/TemperatureResolver.js'
+import { channelDisplayHealthStore } from '../health/channelDisplayHealth.js'
 
 import { ApiResponse } from './shared.js'
 
@@ -45,7 +46,15 @@ router.get('/list', async (req, res) => {
     try {
         await channelManager.init()
         const channels = req.query.withStats ? channelManager.getAllWithStats() : channelManager.getAll()
-        res.json(ApiResponse.ok(channels))
+        await channelDisplayHealthStore.reconcileChannels(channels)
+        const data = await Promise.all(
+            channels.map(async channel => ({
+                ...channel,
+                displayHealth: await channelDisplayHealthStore.getDisplayHealth(channel)
+            }))
+        )
+        res.setHeader('Cache-Control', 'no-store')
+        res.json(ApiResponse.ok(data))
     } catch (error) {
         res.status(500).json(ApiResponse.fail(null, error.message))
     }
@@ -96,6 +105,9 @@ router.put('/:id', async (req, res) => {
         await channelManager.init()
         const channel = await channelManager.update(req.params.id, req.body)
         if (channel) {
+            void channelDisplayHealthStore
+                .invalidate(channel.id, channel)
+                .catch(error => chatLogger.warn('[渠道展示状态] 使测试证据失效失败:', error.message))
             res.json(ApiResponse.ok(channel))
         } else {
             res.status(404).json(ApiResponse.fail(null, 'Channel not found'))
@@ -111,6 +123,9 @@ router.delete('/:id', async (req, res) => {
         await channelManager.init()
         const deleted = await channelManager.delete(req.params.id)
         if (deleted) {
+            void channelDisplayHealthStore
+                .deleteChannel(req.params.id)
+                .catch(error => chatLogger.warn('[渠道展示状态] 删除渠道证据失败:', error.message))
             res.json(ApiResponse.ok(null))
         } else {
             res.status(404).json(ApiResponse.fail(null, 'Channel not found'))
@@ -152,13 +167,21 @@ router.post('/test', async (req, res) => {
         apiInterface,
         openaiApiInterface,
         experimental,
-        openaiResponses
+        openaiResponses,
+        healthRunId
     } = req.body || {}
     const startTime = Date.now()
+
+    if (healthRunId !== undefined && (!id || !channelDisplayHealthStore.isValidRunId(healthRunId))) {
+        return res.status(400).json(ApiResponse.fail(null, 'healthRunId 格式无效'))
+    }
 
     let usedKeyIndex = -1
     let usedKeyName = ''
     let usedStrategy = ''
+    let healthRun = null
+    let healthTicket = null
+    let healthOutcomeRecorded = false
     let channelName = id || '临时测试'
 
     try {
@@ -266,6 +289,8 @@ router.post('/test', async (req, res) => {
                 actualTestModel = mapping.actualModel
                 chatLogger.info(`[渠道测试] 模型重定向: ${testModel} -> ${actualTestModel}`)
             }
+            healthRun = await channelDisplayHealthStore.beginHealthRun(channel, healthRunId)
+            healthTicket = healthRun.beginModel(testModel)
         }
         const maxTokens = advanced?.llm?.maxTokens || 100
         const thinkingOptions = resolveThinkingOptions({ channel: { advanced } })
@@ -313,6 +338,8 @@ router.post('/test', async (req, res) => {
         })
         const response = delegated.response
         if (!response || !response.contents || !Array.isArray(response.contents)) {
+            healthRun?.recordResult(healthTicket, { success: false, completedAt: Date.now() })
+            healthOutcomeRecorded = true
             return res.status(500).json(ApiResponse.fail(null, '连接失败: API响应格式不正确'))
         }
         replyText = response.contents
@@ -321,6 +348,8 @@ router.post('/test', async (req, res) => {
             .join('')
         apiUsage = response.usage
         reportedModel = response.model || null
+        healthRun?.recordResult(healthTicket, { success: true, completedAt: Date.now() })
+        healthOutcomeRecorded = true
 
         const elapsed = Date.now() - startTime
 
@@ -362,6 +391,7 @@ router.post('/test', async (req, res) => {
     } catch (error) {
         const elapsed = Date.now() - startTime
         chatLogger.error('[测试渠道] 错误:', error.message)
+        if (!healthOutcomeRecorded) healthRun?.recordResult(healthTicket, { success: false, completedAt: Date.now() })
 
         await statsService.recordApiCall({
             channelId: id || 'test',
@@ -394,8 +424,16 @@ router.post('/:id/test-baseurls', async (req, res) => {
         await channelManager.init()
         const { id } = req.params
         const { forceRetest = false } = req.body
+        const channelBeforeTest = channelManager.get(id)
+        const previousSelectedIndex = channelBeforeTest?.selectedBaseUrlIndex
 
         const result = await channelManager.testAndSelectBestBaseUrl(id, { forceRetest })
+        const updatedChannel = channelManager.get(id)
+        if (updatedChannel && updatedChannel.selectedBaseUrlIndex !== previousSelectedIndex) {
+            void channelDisplayHealthStore
+                .invalidate(id, updatedChannel)
+                .catch(error => chatLogger.warn('[渠道展示状态] baseUrl 更新后失效测试证据失败:', error.message))
+        }
 
         res.json(
             ApiResponse.ok({
@@ -432,6 +470,9 @@ router.put('/:id/select-baseurl', async (req, res) => {
         channel.selectedBaseUrlIndex = index
         channel.baseUrl = baseUrls[index]
         await channelManager.saveToConfig()
+        void channelDisplayHealthStore
+            .invalidate(id, channel)
+            .catch(error => chatLogger.warn('[渠道展示状态] baseUrl 切换后失效测试证据失败:', error.message))
 
         res.json(
             ApiResponse.ok({
@@ -483,7 +524,11 @@ router.post('/fetch-models', async (req, res) => {
  * @returns {Promise<void>}
  */
 async function runBatchTest(req, res) {
-    const { channelId, models, concurrency } = req.body || {}
+    const { channelId, models, concurrency, healthRunId } = req.body || {}
+
+    if (healthRunId !== undefined && !channelDisplayHealthStore.isValidRunId(healthRunId)) {
+        return res.status(400).json(ApiResponse.fail(null, 'healthRunId 格式无效'))
+    }
 
     // 解构默认值只在 undefined 时生效：传 0、负数或 null 会让下方 i += concurrency 永不推进，
     // 造成事件循环饥饿且不触发 OOM（进程假死）。此处统一钳制到 [1, 20]。
@@ -506,9 +551,11 @@ async function runBatchTest(req, res) {
         return res.status(400).json(ApiResponse.fail(null, '没有可测试的模型'))
     }
 
+    const healthRun = await channelDisplayHealthStore.beginHealthRun(channel, healthRunId)
     const results = []
 
     const testSingleModel = async model => {
+        const healthTicket = healthRun.beginModel(model)
         const startTime = Date.now()
         let keyInfo = null
         try {
@@ -565,14 +612,17 @@ async function runBatchTest(req, res) {
                     .map(c => c.text)
                     .join('') || ''
 
-            return {
+            const result = {
                 model,
                 success: true,
                 elapsed,
                 response: replyText.substring(0, 100),
                 keyInfo: keyInfo ? { name: keyInfo.keyName, index: keyInfo.keyIndex, strategy: keyInfo.strategy } : null
             }
+            healthRun.recordResult(healthTicket, { success: true, completedAt: Date.now() })
+            return result
         } catch (error) {
+            healthRun.recordResult(healthTicket, { success: false, completedAt: Date.now() })
             return {
                 model,
                 success: false,
@@ -618,12 +668,18 @@ router.post('/batch-test', async (req, res) => {
 router.post('/test-model', async (req, res) => {
     const startTime = Date.now()
     // channelId / model 必须定义在 try 之外：下方 catch 块会引用 model 拼装失败响应
-    const { channelId, model } = req.body || {}
+    const { channelId, model, healthRunId } = req.body || {}
     // keyInfo 同理：catch 需要回传命中的 Key，声明在 try 内会让 catch 引用不到
     let keyInfo = null
+    let healthRun = null
+    let healthTicket = null
+    let healthOutcomeRecorded = false
     try {
         if (!channelId || !model) {
             return res.status(400).json(ApiResponse.fail(null, 'channelId and model are required'))
+        }
+        if (healthRunId !== undefined && !channelDisplayHealthStore.isValidRunId(healthRunId)) {
+            return res.status(400).json(ApiResponse.fail(null, 'healthRunId 格式无效'))
         }
 
         await channelManager.init()
@@ -632,6 +688,9 @@ router.post('/test-model', async (req, res) => {
         if (!channel) {
             return res.status(404).json(ApiResponse.fail(null, 'Channel not found'))
         }
+
+        healthRun = await channelDisplayHealthStore.beginHealthRun(channel, healthRunId)
+        healthTicket = healthRun.beginModel(model)
 
         let apiKey = channel.apiKey
         if (channel.apiKeys && channel.apiKeys.length > 0) {
@@ -689,6 +748,8 @@ router.post('/test-model', async (req, res) => {
                 .map(c => c.text)
                 .join('') || ''
 
+        healthRun?.recordResult(healthTicket, { success: true, completedAt: Date.now() })
+        healthOutcomeRecorded = true
         res.json(
             ApiResponse.ok({
                 model,
@@ -705,6 +766,7 @@ router.post('/test-model', async (req, res) => {
          * error 字段与 data 形状保留，兼容旧调用方对 data.success / data.error 的读取。
          */
         chatLogger.error('[单模型测试] 错误:', error.message)
+        if (!healthOutcomeRecorded) healthRun?.recordResult(healthTicket, { success: false, completedAt: Date.now() })
         res.json(
             ApiResponse.fail(
                 {

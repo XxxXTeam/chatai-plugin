@@ -6,6 +6,7 @@ import { chatLogger } from '../../core/utils/logger.js'
 // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 历史遗留导入，暂保留
 import config from '../../../config/config.js'
 import { resolveTemperature } from '../llm/TemperatureResolver.js'
+import { channelDisplayHealthStore } from '../health/channelDisplayHealth.js'
 
 const router = express.Router()
 
@@ -36,7 +37,10 @@ function sseResponse(res) {
  * @returns {Promise<void>}
  */
 async function runBatchTestSse(req, res) {
-    const { channelId, models, clearPrevious = true } = req.body || {}
+    const { channelId, models, clearPrevious = true, healthRunId } = req.body || {}
+    if (healthRunId !== undefined && !channelDisplayHealthStore.isValidRunId(healthRunId)) {
+        return res.status(400).json(ApiResponse.fail(null, 'healthRunId 格式无效'))
+    }
     // 解构默认值只在 undefined 时生效：concurrency 传 0、负数或 null 时，
     // 下方内层 while (running < concurrency) 永不进入，modelIndex 永不推进，
     // 外层 while 每 50ms 空转一次且永不退出，请求被永久挂起。此处统一钳制到 [1, 20]。
@@ -59,6 +63,9 @@ async function runBatchTestSse(req, res) {
     if (!Array.isArray(testModels) || testModels.length === 0) {
         return res.status(400).json(ApiResponse.fail(null, '没有可测试的模型'))
     }
+
+    const healthRun = await channelDisplayHealthStore.beginHealthRun(channel, healthRunId)
+    if (res.destroyed || res.writableEnded) return
 
     // 设置SSE响应
     res.setHeader('Content-Type', 'text/event-stream')
@@ -95,6 +102,7 @@ async function runBatchTestSse(req, res) {
 
     sendEvent('start', {
         testId,
+        healthRunId: healthRun.healthRunId,
         total: testModels.length,
         channelId,
         channelName: channel.name,
@@ -111,6 +119,8 @@ async function runBatchTestSse(req, res) {
         if (testState.aborted) return null
 
         const startTime = Date.now()
+        const healthTicket = healthRun.beginModel(model)
+        let healthOutcomeRecorded = false
         running++
 
         sendEvent('testing', { model, index: idx, running })
@@ -133,6 +143,7 @@ async function runBatchTestSse(req, res) {
 
             /* 统一委托调度：锁定渠道只测指定渠道/当前 Key/指定模型 */
             const { delegateRequest } = await import('../llm/LlmDelegator.js')
+            if (testState.aborted || res.destroyed || res.writableEnded) return null
             const delegated = await delegateRequest({
                 userMessage: { role: 'user', content: [{ type: 'text', text: '你好' }] },
                 initialModel: model,
@@ -160,6 +171,10 @@ async function runBatchTestSse(req, res) {
                 response: replyText.substring(0, 100),
                 keyInfo: keyInfo ? { name: keyInfo.keyName, index: keyInfo.keyIndex } : null
             }
+            if (!testState.aborted) {
+                healthRun.recordResult(healthTicket, { success: true, completedAt: Date.now() })
+                healthOutcomeRecorded = true
+            }
 
             results.push(result)
             sendEvent('result', result)
@@ -181,6 +196,10 @@ async function runBatchTestSse(req, res) {
 
             return result
         } catch (error) {
+            if (!testState.aborted && !healthOutcomeRecorded) {
+                healthRun.recordResult(healthTicket, { success: false, completedAt: Date.now() })
+                healthOutcomeRecorded = true
+            }
             const elapsed = Date.now() - startTime
             const result = {
                 model,
@@ -328,8 +347,11 @@ router.get('/active-tests', async (req, res) => {
 
 // POST /api/test-panel/quick-test - 快速测试单个模型（SSE，防止长耗时请求挂起）
 router.post('/quick-test', async (req, res) => {
-    const { channelId, model, message = '说一声你好' } = req.body || {}
+    const { channelId, model, message = '说一声你好', healthRunId } = req.body || {}
     const startTime = Date.now()
+    if (healthRunId !== undefined && !channelDisplayHealthStore.isValidRunId(healthRunId)) {
+        return res.status(400).json(ApiResponse.fail(null, 'healthRunId 格式无效'))
+    }
 
     // channel 需保留在 try 之外供下方 catch 使用，故初始化单独保护：
     // 原写法把 await channelManager.init() 放在任何 try 外，抛错会变成 unhandledRejection
@@ -353,10 +375,18 @@ router.post('/quick-test', async (req, res) => {
     res.setHeader('X-Accel-Buffering', 'no')
 
     const sendEvent = (event, data) => {
-        if (!res.writableEnded) {
+        if (!aborted && !res.writableEnded && !res.destroyed) {
             res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
         }
     }
+
+    let aborted = false
+    res.on('close', () => {
+        if (!res.writableEnded) aborted = true
+    })
+    let healthRun = null
+    let healthTicket = null
+    let healthOutcomeRecorded = false
 
     try {
         let apiKey = channel.apiKey
@@ -367,14 +397,19 @@ router.post('/quick-test', async (req, res) => {
         }
 
         const requestModel = model || channel.models?.[0]
+        healthRun = await channelDisplayHealthStore.beginHealthRun(channel, healthRunId)
+        if (aborted || res.destroyed || res.writableEnded) return
+        healthTicket = healthRun.beginModel(requestModel)
         sendEvent('start', {
             model: requestModel,
             channel: channel.name,
-            message
+            message,
+            healthRunId: healthRun.healthRunId
         })
 
         /* 统一委托调度：锁定渠道只测指定渠道/当前 Key/指定模型 */
         const { delegateRequest } = await import('../llm/LlmDelegator.js')
+        if (aborted || res.destroyed || res.writableEnded) return
         const delegated = await delegateRequest({
             userMessage: { role: 'user', content: [{ type: 'text', text: message }] },
             initialModel: requestModel,
@@ -397,6 +432,10 @@ router.post('/quick-test', async (req, res) => {
                 .map(c => c.text)
                 .join('') || ''
 
+        if (!aborted) {
+            healthRun.recordResult(healthTicket, { success: true, completedAt: Date.now() })
+            healthOutcomeRecorded = true
+        }
         sendEvent('result', {
             success: true,
             model: requestModel,
@@ -405,6 +444,10 @@ router.post('/quick-test', async (req, res) => {
             keyInfo: keyInfo ? { name: keyInfo.keyName, index: keyInfo.keyIndex } : null
         })
     } catch (error) {
+        if (!aborted && !healthOutcomeRecorded) {
+            healthRun?.recordResult(healthTicket, { success: false, completedAt: Date.now() })
+            healthOutcomeRecorded = true
+        }
         const elapsed = Date.now() - startTime
         sendEvent('error', {
             success: false,

@@ -3,6 +3,10 @@ import fs from 'node:fs'
 import vm from 'node:vm'
 import crypto from 'node:crypto'
 import test from 'node:test'
+import {
+    getChannelConfigSignature,
+    isRealDelegateSuccessSource
+} from '../src/services/health/ChannelDisplayHealthStore.js'
 
 const root = new URL('../', import.meta.url)
 const quiet = { debug() {}, info() {}, warn() {}, error() {}, mark() {} }
@@ -37,7 +41,8 @@ function load(file, names, bindings) {
 export function createCacheRoundTripFixture({
     provider,
     systemPrompt = 'STABLE_SYSTEM',
-    model = 'fixture-model'
+    model = 'fixture-model',
+    recordRealDelegateSuccess = noop
 } = {}) {
     const settings = {
         'llm.defaultModel': model,
@@ -104,6 +109,7 @@ export function createCacheRoundTripFixture({
     const channelManager = {
         channels: new Map([[channel.id, channel]]),
         init: async () => {},
+        get: id => (id === channel.id ? channel : undefined),
         getBestChannel: () => channel,
         getChannelKey: () => ({ key: 'fixture-key', keyIndex: 0 }),
         getActualModel: () => ({ actualModel: model, mapped: false }),
@@ -120,6 +126,9 @@ export function createCacheRoundTripFixture({
         channelManager,
         LlmService,
         PromptCacheService,
+        getChannelConfigSignature,
+        isRealDelegateSuccessSource,
+        channelDisplayHealthStore: { recordRealDelegateSuccess },
         computeDelay: () => 0,
         classifyRetryError: () => ({ type: 'fatal' }),
         expectRetryable: () => false,
@@ -181,6 +190,7 @@ export function createCacheRoundTripFixture({
     })
     return {
         calls,
+        channel,
         PromptCacheService,
         channelId: channel.id,
         async send({ stream = false, message = 'CURRENT' } = {}) {
@@ -202,6 +212,26 @@ export function createCacheRoundTripFixture({
 }
 
 if (!process.env.CHATAI_CACHE_PROBE_ONLY) {
+    test('successful response does not record display evidence against a changed in-flight configuration', async () => {
+        const recorded = []
+        const fixture = createCacheRoundTripFixture({
+            recordRealDelegateSuccess: channel => recorded.push(channel.baseUrl),
+            provider: async (_payload, index) => {
+                if (index === 1) fixture.channel.baseUrl = 'https://different.example.invalid/v1'
+                return {
+                    model: 'fixture-model',
+                    status: 'completed',
+                    output: [{ type: 'message', content: [{ type: 'output_text', text: 'OK' }] }]
+                }
+            }
+        })
+        await fixture.send()
+        assert.deepEqual(recorded, ['http://127.0.0.1'])
+        await fixture.send()
+        assert.equal(fixture.calls.length, 2)
+        assert.deepEqual(recorded, ['http://127.0.0.1'])
+    })
+
     for (const stream of [false, true]) {
         test(`real chat/delegator round trip keeps the key through first and incremental TTL writes (stream=${stream})`, async () => {
             const cache = new Map()

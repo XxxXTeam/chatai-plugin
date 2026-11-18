@@ -20,6 +20,7 @@ data/chaite.db-wal
 data/mcp-servers.json
 data/stats.json
 data/channel-display-order.json
+data/channel-display-health.json
 
 
 sakura-plugin/
