@@ -26,6 +26,8 @@ import { channelManager } from './ChannelManager.js'
 import { computeDelay, classifyRetryError, expectRetryable, pickChannelRetryPolicy } from './BackoffPolicy.js'
 import { PromptCacheService } from './PromptCacheService.js'
 import config from '../../../config/config.js'
+import { channelDisplayHealthStore } from '../health/channelDisplayHealth.js'
+import { getChannelConfigSignature, isRealDelegateSuccessSource } from '../health/ChannelDisplayHealthStore.js'
 
 const logger = chatLogger
 
@@ -395,9 +397,20 @@ export async function delegateRequest(params) {
         let currentChannel = null
         let currentKeyIndex = -1
         let currentClient = null
+        let clientChannelSignature = null
+        const captureChannelSignature = channel => {
+            try {
+                return isRealDelegateSuccessSource({ source, lockChannel, testMode })
+                    ? getChannelConfigSignature(channel)
+                    : null
+            } catch {
+                return null
+            }
+        }
         if (isMainModel && initialChannel) {
             currentChannel = initialChannel
             currentClient = initialClient
+            if (currentClient) clientChannelSignature = captureChannelSignature(currentChannel)
             currentKeyIndex = clientBaseOptions?.keyIndex ?? initialClient?.options?.keyIndex ?? -1
         } else if (lockChannel) {
             currentChannel = null
@@ -474,6 +487,7 @@ export async function delegateRequest(params) {
                     throw modelMismatchError(currentChannel.name)
                 }
                 if (!currentClient) {
+                    clientChannelSignature = captureChannelSignature(currentChannel)
                     const built = clientFactory
                         ? await clientFactory(currentChannel, clientBaseOptions, { model })
                         : await buildClientForChannel(currentChannel, clientBaseOptions, { model })
@@ -545,6 +559,16 @@ export async function delegateRequest(params) {
                     }
                     channelManager.resetChannelError(currentChannel.id)
                     channelManager.reportSuccess(currentChannel.id)
+                    if (clientChannelSignature) {
+                        // 展示证据不能让一次成功的模型响应进入失败重试。
+                        try {
+                            const savedChannel = channelManager.get(currentChannel.id)
+                            if (savedChannel && getChannelConfigSignature(savedChannel) === clientChannelSignature)
+                                channelDisplayHealthStore.recordRealDelegateSuccess(savedChannel, Date.now())
+                        } catch (error) {
+                            logger.debug('[LlmDelegator] 渠道展示状态记录失败:', error.message)
+                        }
+                    }
                     return true
                 }
 
