@@ -7,11 +7,14 @@ const logger = chatLogger
 
 import { redisClient } from '../../core/cache/RedisClient.js'
 import { encode } from 'gpt-tokenizer'
+import { sanitizeToolResultForLog } from '../../core/utils/toolResult.js'
 
 const STATS_KEY = 'chaite:usage_stats'
 const STATS_LIST_KEY = 'chaite:usage_list'
 const MAX_RECORDS = 10000 // 最多保留记录数
 const FILTER_INDEX_BATCH = 500 // 重建筛选索引时每批读取的记录数
+const MAX_REQUEST_CHARS = 32 * 1024 // 单条记录正文序列化字符上限，防止 base64 等大对象入库
+const DETAIL_SCAN_BATCH = 50 // 按 id 扫描详情时分批大小，避免一次把大量大记录拉进内存
 
 /**
  * 使用记录结构
@@ -73,6 +76,20 @@ class UsageStats {
             success: record.success,
             source: record.source
         }
+    }
+
+    /**
+     * 列表/汇总只返回展示所需字段，剔除 request/response 正文（可能含 base64 等近 9MiB 大对象）。
+     * 完整正文改由 getRecord(id) 按需获取，历史记录本身不做任何删除。
+     * @param {Object|null} record
+     * @returns {Object|null}
+     */
+    _toPublicRecord(record) {
+        if (!record || typeof record !== 'object') return record
+        const summary = { ...record }
+        delete summary.request
+        delete summary.response
+        return summary
     }
 
     _parseRaw(raw) {
@@ -243,7 +260,10 @@ class UsageStats {
     }
 
     /**
-     * 截断请求数据（保留原始JSON，限制大小）
+     * 截断请求数据（保留原始JSON，限制大小）。
+     * 工具调用结果、resource、自定义 content 块等此前会 `return c` 原样入库，
+     * 其中夹带的 base64/blob 让单条记录膨胀到近 9MiB。这里改为深度清洗后
+     * 再加整条字节上限兜底，保证任何形状的请求都不会撑爆 Redis 与响应。
      * @param {Object} request - 原始请求
      * @returns {Object} 截断后的请求
      */
@@ -257,19 +277,32 @@ class UsageStats {
             if (truncated.messages && Array.isArray(truncated.messages)) {
                 truncated.messages = truncated.messages.map(msg => {
                     const newMsg = { ...msg }
-                    // 截断过长的 content
                     if (typeof newMsg.content === 'string' && newMsg.content.length > 500) {
                         newMsg.content = newMsg.content.substring(0, 500) + '...(截断)'
                     } else if (Array.isArray(newMsg.content)) {
                         newMsg.content = newMsg.content.map(c => {
-                            if (c.type === 'text' && c.text?.length > 500) {
-                                return { ...c, text: c.text.substring(0, 500) + '...(截断)' }
-                            }
-                            if (c.type === 'image_url' || c.type === 'image') {
+                            if (c && (c.type === 'image_url' || c.type === 'image')) {
                                 return { type: c.type, url: '[图片数据已省略]' }
                             }
-                            return c
+                            if (c && c.type === 'text' && typeof c.text === 'string' && c.text.length > 500) {
+                                return { ...c, text: c.text.substring(0, 500) + '...(截断)' }
+                            }
+                            // 其余块（tool_result / resource / 自定义结构）深度清洗：
+                            // 移除 base64 等二进制字段、裁剪超长字符串、断开循环引用
+                            return c && typeof c === 'object' ? sanitizeToolResultForLog(c) : c
                         })
+                    } else if (newMsg.content && typeof newMsg.content === 'object') {
+                        newMsg.content = sanitizeToolResultForLog(newMsg.content)
+                    }
+                    // tool_calls.function.arguments 等顶层字段同样限长，避免夹带大段 base64
+                    for (const key of Object.keys(newMsg)) {
+                        if (key === 'content') continue
+                        const value = newMsg[key]
+                        if (value && typeof value === 'object') {
+                            newMsg[key] = sanitizeToolResultForLog(value)
+                        } else if (typeof value === 'string' && value.length > 4000) {
+                            newMsg[key] = value.substring(0, 4000) + '...(截断)'
+                        }
                     }
                     return newMsg
                 })
@@ -288,7 +321,11 @@ class UsageStats {
                 }
             }
 
-            // systemPrompt 已在调用处截断，这里不再处理
+            // 兜底：整条请求序列化后仍超限则降级为摘要，杜绝单条记录膨胀
+            const serialized = JSON.stringify(truncated)
+            if (serialized && serialized.length > MAX_REQUEST_CHARS) {
+                return { truncated: true, preview: serialized.substring(0, 2000) + '...' }
+            }
 
             return truncated
         } catch (e) {
@@ -391,7 +428,7 @@ class UsageStats {
             reasoningTokens: record.reasoningTokens || 0,
             duration: record.duration || 0,
             success: isSuccess,
-            error: record.error || null,
+            error: record.error ? String(record.error).substring(0, 500) : null,
             retryCount: record.retryCount || 0,
             channelSwitched: record.channelSwitched || false,
             fallbackUsed: record.fallbackUsed || false,
@@ -511,6 +548,65 @@ class UsageStats {
     async getRecent(limit = 50, filter = {}) {
         const result = await this.getRecentPaged(1, limit, filter)
         return result.records
+    }
+
+    /**
+     * 按 id 取单条完整记录（含 request/response 正文），供「详情点开再取」。
+     * 命中内存缓存最快；否则借筛选索引定位下标单次读取，索引不可用时小批次扫描、命中即停，
+     * 避免把整批近 9MiB 的历史大记录拉进内存。
+     * 返回前统一清洗正文，历史超大记录也不会让单条详情响应再次膨胀。
+     * @param {string} id
+     * @returns {Promise<Object|null>}
+     */
+    async getRecord(id) {
+        if (!id) return null
+        const inMemory = this.recentStats.find(record => record.id === id)
+        if (inMemory) return this._slimDetail(inMemory)
+        try {
+            if (Array.isArray(this._filterIndex)) {
+                const position = this._filterIndex.findIndex(entry => entry && entry.id === id)
+                if (position >= 0) {
+                    const raw = await redisClient.lrange(STATS_LIST_KEY, position, position)
+                    const record = this._parseRaw(Array.isArray(raw) ? raw[0] : null)
+                    if (record && record.id === id) return this._slimDetail(record)
+                }
+            }
+            for (let start = 0; start < MAX_RECORDS; start += DETAIL_SCAN_BATCH) {
+                const stop = Math.min(start + DETAIL_SCAN_BATCH, MAX_RECORDS) - 1
+                const chunk = await redisClient.lrange(STATS_LIST_KEY, start, stop)
+                const items = Array.isArray(chunk) ? chunk : []
+                for (const item of items) {
+                    const record = this._parseRaw(item)
+                    if (record && record.id === id) return this._slimDetail(record)
+                }
+                if (items.length < stop - start + 1) break
+            }
+        } catch (error) {
+            logger.debug('[UsageStats] 按 id 读取记录失败:', error.message)
+        }
+        return null
+    }
+
+    /**
+     * 详情返回前清洗正文：移除 base64/二进制、裁剪超长字符串、断开循环引用，
+     * 保证历史里近 9MiB 的记录不会让单条详情响应再次膨胀。
+     * @param {Object} record
+     * @returns {Object}
+     */
+    _slimDetail(record) {
+        const detail = {
+            ...record,
+            request: record.request ? sanitizeToolResultForLog(record.request) : null,
+            response: record.response ? sanitizeToolResultForLog(record.response) : null
+        }
+        if (JSON.stringify(detail).length > MAX_REQUEST_CHARS) {
+            return {
+                ...record,
+                request: { truncated: true, preview: JSON.stringify(detail.request).substring(0, 2000) },
+                response: null
+            }
+        }
+        return detail
     }
 
     /**
@@ -644,7 +740,8 @@ class UsageStats {
 
         const totalPages = total > 0 ? Math.ceil(total / limit) : 0
         return {
-            records,
+            // 列表只回传展示字段，request/response 正文改由 getRecord(id) 按需获取
+            records: records.map(record => this._toPublicRecord(record)),
             pagination: {
                 page,
                 limit,
@@ -736,20 +833,6 @@ class UsageStats {
     }
 
     /**
-     * 读取最近若干条记录正文（仅用于 /usage 的 recent 字段与详情能力）。
-     * @param {number} limit
-     * @returns {Promise<Object[]>}
-     */
-    async _readRecentLight(limit) {
-        try {
-            const raw = await redisClient.lrange(STATS_LIST_KEY, 0, limit - 1)
-            return (Array.isArray(raw) ? raw : []).map(item => this._parseRaw(item)).filter(Boolean)
-        } catch {
-            return this.recentStats.slice(0, limit)
-        }
-    }
-
-    /**
      * 获取指定天数内的使用统计
      */
     async getStats(days = 7) {
@@ -775,12 +858,10 @@ class UsageStats {
             const records = await this.getRecent(MAX_RECORDS, { startTime: since })
             stats = this.calculateStats(records, `${safeDays}d`)
         }
-        const [modelRanking, channelRanking, recent] = await Promise.all([
-            this.getModelRanking(20),
-            this.getChannelRanking(20),
-            this._readRecentLight(100)
-        ])
-        return { days: safeDays, since, ...stats, modelRanking, channelRanking, recent }
+        // 汇总只返回聚合与排行。旧实现在此附带 100 条完整记录（含 base64 正文），
+        // 是 /usage 响应膨胀到数百 MB 的主因；完整记录改由分页列表 + 详情接口按需获取。
+        const [modelRanking, channelRanking] = await Promise.all([this.getModelRanking(20), this.getChannelRanking(20)])
+        return { days: safeDays, since, ...stats, modelRanking, channelRanking }
     }
 
     /**

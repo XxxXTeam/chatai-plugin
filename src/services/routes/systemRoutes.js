@@ -282,11 +282,13 @@ router.get('/stats/usage', async (req, res) => {
     }
 })
 
-// GET /stats/usage/recent - 最近使用记录
+// GET /stats/usage/recent - 最近使用记录（分页，只返回展示所需字段）
 router.get('/stats/usage/recent', async (req, res) => {
     try {
         const { usageStats } = await import('../stats/UsageStats.js')
-        const { limit = 100, channelId, model, success, status, source, startTime, endTime } = req.query
+        const { channelId, model, success, status, source, startTime, endTime } = req.query
+        // 限制单页条数，完整正文由 /stats/usage/record/:id 按需获取
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 100))
         const filter = {}
         if (channelId) filter.channelId = channelId
         if (model) filter.model = model
@@ -303,9 +305,21 @@ router.get('/stats/usage/recent', async (req, res) => {
         const hasPage = Object.prototype.hasOwnProperty.call(req.query, 'page')
         const page = hasPage ? parseInt(req.query.page) : 1
         const result = hasPage
-            ? await usageStats.getRecentPaged(page, parseInt(limit), filter)
-            : await usageStats.getRecent(parseInt(limit), filter)
+            ? await usageStats.getRecentPaged(page, limit, filter)
+            : await usageStats.getRecent(limit, filter)
         res.json(ChaiteResponse.ok(result))
+    } catch (error) {
+        res.status(500).json(ChaiteResponse.fail(null, error.message))
+    }
+})
+
+// GET /stats/usage/record/:id - 单条记录详情（兼容旧路径）
+router.get('/stats/usage/record/:id', async (req, res) => {
+    try {
+        const { usageStats } = await import('../stats/UsageStats.js')
+        const record = await usageStats.getRecord(req.params.id)
+        if (!record) return res.status(404).json(ChaiteResponse.fail(null, '记录不存在'))
+        res.json(ChaiteResponse.ok(record))
     } catch (error) {
         res.status(500).json(ChaiteResponse.fail(null, error.message))
     }

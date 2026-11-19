@@ -83,10 +83,12 @@ router.get('/usage', async (req, res) => {
     }
 })
 
-// GET /api/stats/usage/recent - 获取最近的使用记录
+// GET /api/stats/usage/recent - 获取最近的使用记录（分页，只返回展示所需字段）
 router.get('/usage/recent', async (req, res) => {
     try {
-        const { limit = 100, source, status, channelId, model, startTime, endTime } = req.query
+        const { source, status, channelId, model, startTime, endTime } = req.query
+        // 限制单页条数，避免一次拉取过多记录；完整正文由 /usage/record/:id 按需获取
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 100))
         const filter = {}
         if (source) filter.source = source
         if (channelId) filter.channelId = channelId
@@ -101,9 +103,20 @@ router.get('/usage/recent', async (req, res) => {
         const hasPage = Object.prototype.hasOwnProperty.call(req.query, 'page')
         const page = hasPage ? parseInt(req.query.page) : 1
         const result = hasPage
-            ? await usageStats.getRecentPaged(page, parseInt(limit), filter)
-            : await usageStats.getRecent(parseInt(limit), filter)
+            ? await usageStats.getRecentPaged(page, limit, filter)
+            : await usageStats.getRecent(limit, filter)
         res.json(ApiResponse.ok(result))
+    } catch (error) {
+        res.status(500).json(ApiResponse.fail(null, error.message))
+    }
+})
+
+// GET /api/stats/usage/record/:id - 单条调用记录完整详情（列表只返回投影字段，详情点开再取）
+router.get('/usage/record/:id', async (req, res) => {
+    try {
+        const record = await usageStats.getRecord(req.params.id)
+        if (!record) return res.status(404).json(ApiResponse.fail(null, '记录不存在'))
+        res.json(ApiResponse.ok(record))
     } catch (error) {
         res.status(500).json(ApiResponse.fail(null, error.message))
     }
