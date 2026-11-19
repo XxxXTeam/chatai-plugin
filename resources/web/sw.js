@@ -1,9 +1,12 @@
 /* eslint-disable */
 
-const BUILD_VERSION = 'b0834e4b2e19'
+const BUILD_VERSION = '74b75ae39f71'
 const CACHE_NAME = 'chatai-assets-' + BUILD_VERSION
 const BASE = '/chatai'
 const PRECACHE = [
+    "/chatai/_next/static/Rfn9r7-TgjOSLdxjgx_rB/_buildManifest.js",
+    "/chatai/_next/static/Rfn9r7-TgjOSLdxjgx_rB/_clientMiddlewareManifest.json",
+    "/chatai/_next/static/Rfn9r7-TgjOSLdxjgx_rB/_ssgManifest.js",
     "/chatai/_next/static/chunks/00bb0180e7732ed2.js",
     "/chatai/_next/static/chunks/07c9d5dadb90f271.js",
     "/chatai/_next/static/chunks/08c50fa76aa9b4fb.js",
@@ -29,12 +32,13 @@ const PRECACHE = [
     "/chatai/_next/static/chunks/375bbc7bec34379e.js",
     "/chatai/_next/static/chunks/375c3f5960b0800b.js",
     "/chatai/_next/static/chunks/383536ed2bc1343a.js",
+    "/chatai/_next/static/chunks/3858c423f18e518f.js",
+    "/chatai/_next/static/chunks/3a28f6b5e564edab.js",
     "/chatai/_next/static/chunks/3ee97f41e0627a77.js",
     "/chatai/_next/static/chunks/3f1a724c60cc37d9.js",
     "/chatai/_next/static/chunks/47a5084af869604d.js",
     "/chatai/_next/static/chunks/4da06f947a4ce962.js",
     "/chatai/_next/static/chunks/4f2b34455d31b8a1.js",
-    "/chatai/_next/static/chunks/5716711855e6e33c.js",
     "/chatai/_next/static/chunks/5f05aac0e718da06.js",
     "/chatai/_next/static/chunks/61cea0e84817836a.js",
     "/chatai/_next/static/chunks/63143f5aaed73e41.js",
@@ -49,7 +53,6 @@ const PRECACHE = [
     "/chatai/_next/static/chunks/90cb6a09b09abc64.js",
     "/chatai/_next/static/chunks/910b6abe6aa1aa4a.js",
     "/chatai/_next/static/chunks/920ddcad96e11999.css",
-    "/chatai/_next/static/chunks/9b22b5b35935854f.js",
     "/chatai/_next/static/chunks/9b2c5451f0b67975.js",
     "/chatai/_next/static/chunks/9eac02f5ef348887.js",
     "/chatai/_next/static/chunks/9f46749ac97b863a.js",
@@ -60,13 +63,13 @@ const PRECACHE = [
     "/chatai/_next/static/chunks/af1264b170dd3b20.js",
     "/chatai/_next/static/chunks/b554ca9bb56aab97.js",
     "/chatai/_next/static/chunks/b9683c2050736825.js",
+    "/chatai/_next/static/chunks/b9fa3460d2cb4168.js",
     "/chatai/_next/static/chunks/bc47e5b5617f8433.js",
     "/chatai/_next/static/chunks/bf728d22cf07951e.js",
     "/chatai/_next/static/chunks/c058d8a3eabc7149.js",
     "/chatai/_next/static/chunks/c37377ce197afcd2.js",
     "/chatai/_next/static/chunks/c476a887dc6cc71d.js",
     "/chatai/_next/static/chunks/c80f5a16fd56b6cf.js",
-    "/chatai/_next/static/chunks/d1800f46f072bd73.js",
     "/chatai/_next/static/chunks/d186c1ddb4cbc04a.js",
     "/chatai/_next/static/chunks/d19e0b5de21468ba.js",
     "/chatai/_next/static/chunks/d742f3e813296f40.js",
@@ -79,9 +82,6 @@ const PRECACHE = [
     "/chatai/_next/static/chunks/ffc6f60fe91ac0a9.js",
     "/chatai/_next/static/chunks/turbopack-6f7fb830c500f7c9.js",
     "/chatai/_next/static/media/favicon.0b3bf435.ico",
-    "/chatai/_next/static/wvWtEt9SxHbODpLvqmHB3/_buildManifest.js",
-    "/chatai/_next/static/wvWtEt9SxHbODpLvqmHB3/_clientMiddlewareManifest.json",
-    "/chatai/_next/static/wvWtEt9SxHbODpLvqmHB3/_ssgManifest.js",
     "/chatai/favicon.ico",
     "/chatai/file.svg",
     "/chatai/globe.svg",
