@@ -1,8 +1,7 @@
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import fetch from 'node-fetch'
-import fs from 'node:fs'
 import { auth, extractWWWAuthenticateParams, refreshAuthorization } from '@modelcontextprotocol/sdk/client/auth.js'
-import { McpOAuthStore } from './McpOAuthStore.js'
+import { McpOAuthDbStore } from './McpOAuthDbStore.js'
 import { createOAuthEndpointFetch, parseOAuthUrl } from './McpOAuthNetwork.js'
 
 const digest = value => createHash('sha256').update(value).digest('hex')
@@ -45,12 +44,13 @@ function loopbackOrigin(value) {
 /** 普通 MCP 客户端的 OAuth 适配器；所有凭证仅保留在服务端。 */
 export class McpOAuthClient {
     constructor({
-        store = new McpOAuthStore(),
+        store = new McpOAuthDbStore(),
         getPublicUrl,
         getMountPath,
         now = Date.now,
         oauthFetch,
         resourceFetch,
+        probeFetch,
         transportFetch = fetch
     } = {}) {
         Object.assign(this, { store, getPublicUrl, getMountPath, now, transportFetch })
@@ -59,10 +59,12 @@ export class McpOAuthClient {
             resourceFetch ||
             ((url, init) =>
                 createOAuthEndpointFetch(String(url), { maxBytes: 16 * 1024 * 1024, allowQuery: true })(url, init))
+        this.probeFetch =
+            probeFetch || ((url, init) => createOAuthEndpointFetch(String(url), { maxBytes: 256 * 1024 })(url, init))
         this.attempts = new Map()
         this.refreshes = new Map()
         this.controllers = new Map()
-        this.activeRecords = new Set()
+        this.probes = new Map()
     }
 
     /**
@@ -116,10 +118,11 @@ export class McpOAuthClient {
     }
 
     record(name) {
-        if (this.store.file && !fs.existsSync(this.store.file)) return undefined
-        const record = this.store.read().get(keyFor(name))
-        if (record) this.activeRecords.add(name)
-        return record
+        try {
+            return this.store.read().get(keyFor(name))
+        } catch {
+            return undefined
+        }
     }
 
     bind(name, url) {
@@ -129,7 +132,6 @@ export class McpOAuthClient {
             this.cancel(name)
             record = { url, revision: randomUUID() }
             this.store.mutate(records => records.set(keyFor(name), record))
-            this.activeRecords.add(name)
         }
         return record
     }
@@ -164,9 +166,9 @@ export class McpOAuthClient {
 
     remove(name) {
         this.cancel(name)
-        if (!this.activeRecords.has(name)) return
-        this.store.mutate(records => records.delete(keyFor(name)))
-        this.activeRecords.delete(name)
+        try {
+            this.store.mutate(records => records.delete(keyFor(name)))
+        } catch {}
     }
 
     status(name) {
@@ -200,8 +202,9 @@ export class McpOAuthClient {
         for (const [key, record] of records) {
             if (!key.startsWith('client:')) continue
             result.set(key.slice('client:'.length), {
-                detected: Boolean(record.challenge || record.tokens),
-                authorized: Boolean(record.tokens)
+                detected: Boolean(record.challenge || record.tokens || record.probe?.authorizationServers?.length),
+                authorized: Boolean(record.tokens),
+                expiresAt: record.expiresAt ?? null
             })
         }
         return result
@@ -305,8 +308,10 @@ export class McpOAuthClient {
                 authorizationCode,
                 resourceMetadataUrl: record.challenge?.resourceMetadataUrl
                     ? new URL(record.challenge.resourceMetadataUrl)
-                    : undefined,
-                scope: record.challenge?.scope,
+                    : record.probe?.resourceMetadataUrl
+                      ? new URL(record.probe.resourceMetadataUrl)
+                      : undefined,
+                scope: record.challenge?.scope || record.probe?.scope,
                 fetchFn: (url, init = {}) => this.sdkRequest(url, { ...init, signal: controller.signal })
             })
         } catch (error) {
@@ -319,6 +324,7 @@ export class McpOAuthClient {
     }
 
     async start(name, url, { origin } = {}) {
+        await this.probe(name, url)
         const callback = this.callbackUrl(origin)
         const clientMetadataUrl = this.metadataUrl(origin)
         let record = this.bind(name, url)
@@ -372,6 +378,65 @@ export class McpOAuthClient {
         const result = await this.authorize(name, record, attempt, query.code)
         if (result !== 'AUTHORIZED') throw new McpAuthorizationRequired()
         return name
+    }
+
+    /**
+     * RFC 9728：服务器是否公开受保护资源元数据（即支持 OAuth）。
+     * 仅读取 well-known 文档，不调用 MCP 方法、不写入令牌。
+     * @param {string} name - 服务器名称
+     * @param {string} rawUrl - MCP 服务地址
+     * @returns {Promise<{detected: boolean}>}
+     */
+    async probe(name, rawUrl) {
+        if (this.probes.has(name)) return this.probes.get(name)
+        const task = this.runProbe(name, rawUrl)
+        this.probes.set(name, task)
+        return task
+    }
+
+    async runProbe(name, rawUrl) {
+        let url
+        try {
+            url = parseOAuthUrl(rawUrl)
+        } catch {
+            return { detected: false }
+        }
+        const path = url.pathname.replace(/\/$/, '')
+        const candidates = [
+            `${url.origin}/.well-known/oauth-protected-resource${path}`,
+            `${url.origin}/.well-known/oauth-protected-resource`
+        ]
+        for (const candidate of candidates) {
+            try {
+                const response = await this.probeFetch(candidate, { headers: { Accept: 'application/json' } })
+                if (response.status !== 200) continue
+                const document = await response.json()
+                const servers = Array.isArray(document?.authorization_servers)
+                    ? document.authorization_servers.filter(item => typeof item === 'string' && item)
+                    : []
+                if (!servers.length) continue
+                const probe = {
+                    resourceMetadataUrl: candidate,
+                    authorizationServers: servers,
+                    scope: typeof document.scope === 'string' ? document.scope : undefined,
+                    at: this.now()
+                }
+                const record = this.record(name)
+                if (record && record.url === url.href) {
+                    this.patch(name, record.revision, { probe })
+                } else {
+                    const revision = randomUUID()
+                    this.store.mutate(records => records.set(keyFor(name), { url: url.href, revision, probe }))
+                }
+                return { detected: true }
+            } catch {}
+        }
+        return { detected: false }
+    }
+
+    detected(name) {
+        const record = this.record(name)
+        return Boolean(record?.challenge || record?.tokens || record?.probe?.authorizationServers?.length)
     }
 
     /** 网络刷新失败允许后台恢复；只有明确认证失效才要求重新授权。 */

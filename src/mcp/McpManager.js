@@ -676,6 +676,8 @@ export class McpManager {
 
         const success = results.filter(r => r.status === 'fulfilled' && r.value.success).length
         logger.debug(`[MCP] Loaded ${success}/${serverNames.length} external servers`)
+        // 已保存的服务器同样主动探测 OAuth：匿名可连接时不会收到 401。
+        for (const name of serverNames) void this.probeOAuth(name, servers[name])
     }
 
     /**
@@ -1336,7 +1338,28 @@ export class McpManager {
         if (connectError && connectError.code !== 'auth_required') {
             this.scheduleServerRetry(name, normalizedConfig, connectError)
         }
+        void this.probeOAuth(name, normalizedConfig)
         return this.getServer(name)
+    }
+
+    /**
+     * 主动探测服务器是否公开 OAuth 受保护资源元数据；失败不影响连接。
+     * 匿名也能连接的服务器不会自动收到 401，必须显式探测才能提示授权。
+     * @param {string} name - 服务器名称
+     * @param {Object} serverConfig - 规范化后的服务器配置
+     * @returns {Promise<void>}
+     */
+    async probeOAuth(name, serverConfig) {
+        try {
+            if (!serverConfig || !['http', 'streamable-http', 'sse'].includes(serverConfig.type)) return
+            if (serverConfig.oauth === false) return
+            const hasStaticAuth = Object.keys(serverConfig.headers || {}).some(
+                key => key.toLowerCase() === 'authorization'
+            )
+            if (hasStaticAuth) return
+            if (this.oauth.states?.().get(name)?.authorized) return
+            await this.oauth.probe(name, serverConfig.url)
+        } catch {}
     }
 
     /**
@@ -1393,6 +1416,7 @@ export class McpManager {
             }
             this.throwMutationError('保存 MCP 服务器更新', operationError, restoreError)
         }
+        void this.probeOAuth(name, normalizedConfig)
         return this.getServer(name)
     }
 
@@ -1582,6 +1606,7 @@ export class McpManager {
                 status: info.status,
                 oauth: oauthStates.get(name)?.authorized === true,
                 oauthDetected: info.status === 'auth_required' || oauthStates.get(name)?.detected === true,
+                oauthExpiresAt: oauthStates.get(name)?.expiresAt ?? null,
                 authorization: this.oauth.pending?.(name) || undefined,
                 retryAttempt: info.retryAttempt,
                 nextRetryAt: info.nextRetryAt,
@@ -1613,6 +1638,7 @@ export class McpManager {
             status: server.status,
             oauth: oauthState.authorized === true,
             oauthDetected: server.status === 'auth_required' || oauthState.detected === true,
+            oauthExpiresAt: oauthState.expiresAt ?? null,
             authorization: this.oauth.pending?.(name) || undefined,
             retryAttempt: server.retryAttempt,
             nextRetryAt: server.nextRetryAt,

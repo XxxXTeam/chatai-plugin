@@ -264,6 +264,13 @@ class DatabaseService {
             CREATE INDEX IF NOT EXISTS idx_struct_mem_category ON structured_memories(category);
             CREATE INDEX IF NOT EXISTS idx_struct_mem_user_group ON structured_memories(user_id, group_id);
             CREATE INDEX IF NOT EXISTS idx_struct_mem_active ON structured_memories(is_active);
+
+            -- MCP OAuth 客户端凭据（仅服务端读取，不进入服务器配置或聊天数据）
+            CREATE TABLE IF NOT EXISTS mcp_oauth_credentials (
+                name TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
         `)
         const structCols = this.db.prepare(`PRAGMA table_info(structured_memories)`).all()
         const hasCol = name => structCols.some(col => col.name === name)

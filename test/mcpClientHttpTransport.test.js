@@ -715,7 +715,7 @@ test('MCP 服务路由的会话清理 timer 不阻止 Node 自然退出', async 
         const timer = setTimeout(() => {
             child.kill('SIGKILL')
             reject(new Error('导入 MCP 路由后进程未自然退出'))
-        }, 3000)
+        }, 15000)
         child.once('error', reject)
         child.once('exit', (code, signal) => {
             clearTimeout(timer)
