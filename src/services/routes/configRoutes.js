@@ -2,12 +2,22 @@
  * 配置路由模块
  */
 import express from 'express'
-import config, { FORBIDDEN_CONFIG_KEYS, isSafeConfigPath } from '../../../config/config.js'
+import config, { cloneConfigValue, FORBIDDEN_CONFIG_KEYS, isSafeConfigPath } from '../../../config/config.js'
 import { ChaiteResponse } from './shared.js'
 import { chatLogger } from '../../core/utils/logger.js'
 import { groupSummaryPushService } from '../group/GroupSummaryPushService.js'
 
 const router = express.Router()
+
+router.use((_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store')
+    next()
+})
+
+/** 从配置中投影允许公开的设置字段，不返回认证凭证。 */
+function pickSettings(settings, keys) {
+    return Object.fromEntries(keys.filter(key => Object.hasOwn(settings || {}, key)).map(key => [key, settings[key]]))
+}
 
 // GET /config - 获取配置
 router.get('/', (req, res) => {
@@ -20,6 +30,7 @@ router.get('/', (req, res) => {
             trigger: config.get('trigger'),
             context: config.get('context'),
             bym: config.get('bym'),
+            proactiveChat: config.get('proactiveChat'),
             game: config.get('game'),
             tools: config.get('tools'),
             personality: config.get('personality'),
@@ -28,14 +39,17 @@ router.get('/', (req, res) => {
             render: config.get('render'),
             features: config.get('features'),
             memory: config.get('memory'),
-            mcp: config.get('mcp'),
+            mcp: {
+                ...pickSettings(config.get('mcp'), ['enabled', 'timeouts']),
+                server: pickSettings(config.get('mcp.server'), ['enabled'])
+            },
             errorNotify: config.get('errorNotify'),
             web: {
                 enabled: config.get('web.enabled'),
                 port: config.get('web.port'),
                 loginLinks: config.get('web.loginLinks') || [],
                 publicUrl: config.get('web.publicUrl') || '',
-                permanentAuthToken: config.get('web.permanentAuthToken') || null
+                hasPermanentToken: Boolean(config.get('web.permanentAuthToken'))
             }
         }
         res.json(ChaiteResponse.ok(safeConfig))
@@ -70,6 +84,30 @@ function deepMerge(target, source) {
     return target
 }
 
+/** 在独立快照上准备更新，避免后续校验失败时污染运行中配置。 */
+function prepareConfigUpdates(updates) {
+    const prepared = cloneConfigValue(config.config)
+    for (const [key, value] of Object.entries(updates)) {
+        const keys = key.split('.')
+        if (!isSafeConfigPath(keys)) {
+            throw Object.assign(new Error(`非法的配置项: ${key}`), { status: 400 })
+        }
+        let target = prepared
+        for (const segment of keys.slice(0, -1)) {
+            if (!Object.hasOwn(target, segment) || !target[segment]) target[segment] = {}
+            if (typeof target[segment] !== 'object') {
+                throw Object.assign(new Error(`配置路径不是对象: ${key}`), { status: 400 })
+            }
+            target = target[segment]
+        }
+        const last = keys.at(-1)
+        const previous = Object.hasOwn(target, last) ? target[last] : undefined
+        target[last] =
+            value && typeof value === 'object' && !Array.isArray(value) ? deepMerge({ ...previous }, value) : value
+    }
+    return prepared
+}
+
 // POST /config - 更新配置（支持深度合并）
 router.post('/', async (req, res) => {
     try {
@@ -77,29 +115,7 @@ router.post('/', async (req, res) => {
         if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
             return res.status(400).json(ChaiteResponse.fail(null, '请求体必须是配置对象'))
         }
-        // 先在内存中合并所有更新，最后一次性保存
-        for (const [key, value] of Object.entries(updates)) {
-            const keys = key.split('.')
-            // 顶层键与点分路径都要校验，否则 { "__proto__.x": 1 } / { "constructor.prototype.x": 1 } 可污染原型
-            if (!isSafeConfigPath(keys)) {
-                return res.status(400).json(ChaiteResponse.fail(null, `非法的配置项: ${key}`))
-            }
-            let assigned = value
-            if (value && typeof value === 'object' && !Array.isArray(value)) {
-                // 深度合并对象
-                const existing = config.get(key) || {}
-                assigned = deepMerge({ ...existing }, value)
-            }
-            // 直接修改内存配置，不立即保存
-            let obj = config.config
-            for (let i = 0; i < keys.length - 1; i++) {
-                if (!obj[keys[i]]) obj[keys[i]] = {}
-                obj = obj[keys[i]]
-            }
-            obj[keys[keys.length - 1]] = assigned
-        }
-        // 所有更新完成后，一次性保存到文件
-        config.save()
+        config.save(prepareConfigUpdates(updates))
         chatLogger.debug('[WebServer] 配置已保存')
 
         // 如果更新了推送相关配置，重载推送服务
@@ -111,7 +127,7 @@ router.post('/', async (req, res) => {
 
         res.json(ChaiteResponse.ok({ success: true }))
     } catch (error) {
-        res.status(500).json(ChaiteResponse.fail(null, error.message))
+        res.status(error.status === 400 ? 400 : 500).json(ChaiteResponse.fail(null, error.message))
     }
 })
 
@@ -123,9 +139,12 @@ router.get('/advanced', (req, res) => {
                 llm: config.get('llm'),
                 context: config.get('context'),
                 tools: config.get('tools'),
-                proxy: config.get('proxy'),
-                web: config.get('web'),
-                redis: config.get('redis'),
+                proxy: pickSettings(config.get('proxy'), ['enabled', 'scopes']),
+                web: pickSettings(config.get('web'), ['enabled', 'port', 'sharePort', 'mountPath', 'corsOrigins']),
+                redis: {
+                    ...pickSettings(config.get('redis'), ['enabled', 'host', 'port', 'db']),
+                    hasPassword: Boolean(config.get('redis.password'))
+                },
                 update: config.get('update')
             })
         )
@@ -137,14 +156,34 @@ router.get('/advanced', (req, res) => {
 // PUT /config/advanced - 更新高级配置
 router.put('/advanced', async (req, res) => {
     try {
+        if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+            return res.status(400).json(ChaiteResponse.fail(null, '请求体必须是配置对象'))
+        }
+        for (const key of ['llm', 'context', 'tools', 'proxy', 'web', 'redis', 'update']) {
+            const section = req.body[key]
+            if (section != null && (typeof section !== 'object' || Array.isArray(section))) {
+                return res.status(400).json(ChaiteResponse.fail(null, `配置段必须是对象: ${key}`))
+            }
+        }
         const { llm, context, tools, proxy, web, redis, update } = req.body
-        if (llm) config.set('llm', { ...config.get('llm'), ...llm })
-        if (context) config.set('context', { ...config.get('context'), ...context })
-        if (tools) config.set('tools', { ...config.get('tools'), ...tools })
-        if (proxy) config.set('proxy', { ...config.get('proxy'), ...proxy })
-        if (web) config.set('web', { ...config.get('web'), ...web })
-        if (redis) config.set('redis', { ...config.get('redis'), ...redis })
-        if (update) config.set('update', { ...config.get('update'), ...update })
+        if (redis && Object.hasOwn(redis, 'password') && typeof redis.password !== 'string') {
+            return res.status(400).json(ChaiteResponse.fail(null, 'Redis 密码必须是字符串，清除时传空字符串'))
+        }
+        const updates = {}
+        if (llm) updates.llm = { ...config.get('llm'), ...llm }
+        if (context) updates.context = { ...config.get('context'), ...context }
+        if (tools) updates.tools = { ...config.get('tools'), ...tools }
+        if (proxy) updates.proxy = { ...config.get('proxy'), ...proxy }
+        if (web) {
+            const settings = pickSettings(web, ['enabled', 'port', 'sharePort', 'mountPath', 'corsOrigins'])
+            if (Object.keys(settings).length) updates.web = { ...config.get('web'), ...settings }
+        }
+        if (redis) {
+            const settings = pickSettings(redis, ['enabled', 'host', 'port', 'db', 'password'])
+            if (Object.keys(settings).length) updates.redis = { ...config.get('redis'), ...settings }
+        }
+        if (update) updates.update = { ...config.get('update'), ...update }
+        config.setMany(updates)
         chatLogger.debug('[ConfigRoutes] 高级配置已保存')
         res.json(ChaiteResponse.ok({ success: true }))
     } catch (error) {
@@ -227,8 +266,10 @@ router.get('/links', (req, res) => {
 router.put('/links', async (req, res) => {
     try {
         const { loginLinks, publicUrl } = req.body
-        if (loginLinks !== undefined) config.set('web.loginLinks', loginLinks)
-        if (publicUrl !== undefined) config.set('web.publicUrl', publicUrl)
+        const updates = {}
+        if (loginLinks !== undefined) updates['web.loginLinks'] = loginLinks
+        if (publicUrl !== undefined) updates['web.publicUrl'] = publicUrl
+        config.setMany(updates)
         res.json(ChaiteResponse.ok({ success: true }))
     } catch (error) {
         res.status(500).json(ChaiteResponse.fail(null, error.message))
@@ -311,8 +352,7 @@ router.get('/init-status', (req, res) => {
 // POST /config/init-complete - 标记初始化完成
 router.post('/init-complete', async (req, res) => {
     try {
-        config.set('system.initCompleted', true)
-        config.set('system.initCompletedAt', new Date().toISOString())
+        config.setMany({ 'system.initCompleted': true, 'system.initCompletedAt': new Date().toISOString() })
         chatLogger.info('[ConfigRoutes] 初始化引导已完成')
         res.json(ChaiteResponse.ok({ success: true }))
     } catch (error) {
@@ -355,7 +395,7 @@ router.get('/tour-status/:tourId', (req, res) => {
 router.post('/tour-complete/:tourId', async (req, res) => {
     try {
         const { tourId } = req.params
-        const tours = config.get('system.tours') || {}
+        const tours = cloneConfigValue(config.get('system.tours') || {})
         tours[tourId] = {
             completed: true,
             skipped: false,
@@ -373,7 +413,7 @@ router.post('/tour-complete/:tourId', async (req, res) => {
 router.post('/tour-skip/:tourId', async (req, res) => {
     try {
         const { tourId } = req.params
-        const tours = config.get('system.tours') || {}
+        const tours = cloneConfigValue(config.get('system.tours') || {})
         tours[tourId] = {
             completed: false,
             skipped: true,
@@ -391,7 +431,7 @@ router.post('/tour-skip/:tourId', async (req, res) => {
 router.post('/tour-reset/:tourId', async (req, res) => {
     try {
         const { tourId } = req.params
-        const tours = config.get('system.tours') || {}
+        const tours = cloneConfigValue(config.get('system.tours') || {})
         delete tours[tourId]
         config.set('system.tours', tours)
         chatLogger.info(`[ConfigRoutes] 引导 ${tourId} 已重置`)
@@ -405,10 +445,11 @@ router.post('/tour-reset/:tourId', async (req, res) => {
 router.post('/quick-setup', async (req, res) => {
     try {
         const { channel, model, triggerPrefixes } = req.body
+        const updates = {}
 
         // 如果提供了渠道配置，创建渠道
         if (channel) {
-            const channels = config.get('channels') || []
+            const channels = cloneConfigValue(config.get('channels') || [])
             const newChannel = {
                 id: `quick-setup-${Date.now()}`,
                 name: channel.name || '快速配置渠道',
@@ -420,18 +461,19 @@ router.post('/quick-setup', async (req, res) => {
                 priority: 0
             }
             channels.push(newChannel)
-            config.set('channels', channels)
+            updates.channels = channels
         }
 
         // 设置默认模型
         if (model) {
-            config.set('llm.defaultModel', model)
+            updates['llm.defaultModel'] = model
         }
 
         // 设置触发前缀
         if (triggerPrefixes && Array.isArray(triggerPrefixes)) {
-            config.set('trigger.prefixes', triggerPrefixes)
+            updates['trigger.prefixes'] = triggerPrefixes
         }
+        config.setMany(updates)
 
         chatLogger.info('[ConfigRoutes] 快速配置已完成')
         res.json(ChaiteResponse.ok({ success: true }))
@@ -478,7 +520,7 @@ router.get('/mcp-server', async (req, res) => {
  */
 router.put('/mcp-server', async (req, res) => {
     try {
-        const current = config.get('mcp.server') || {}
+        const current = cloneConfigValue(config.get('mcp.server') || {})
         const { enabled, apiKey } = req.body
 
         if (enabled !== undefined) current.enabled = !!enabled
@@ -510,7 +552,7 @@ router.post('/mcp-server/generate-key', async (req, res) => {
     try {
         const crypto = await import('node:crypto')
         const apiKey = `mcp-${crypto.randomBytes(24).toString('hex')}`
-        const current = config.get('mcp.server') || {}
+        const current = cloneConfigValue(config.get('mcp.server') || {})
         current.apiKey = apiKey
         current.enabled = true
         config.set('mcp.server', current)

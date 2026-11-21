@@ -5,6 +5,7 @@
 import express from 'express'
 import { ChaiteResponse, getRawDatabase } from './shared.js'
 import { memoryService } from '../memory/MemoryService.js'
+import { memoryClearService } from '../memory/MemoryClearService.js'
 import { memorySummarizer } from '../memory/MemorySummarizer.js'
 import { memoryLlmScheduler } from '../memory/MemoryLlmScheduler.js'
 import { MemoryCategory, CategoryLabels, isValidCategory } from '../memory/MemoryTypes.js'
@@ -74,6 +75,17 @@ router.post('/search', async (req, res) => {
         res.json(ChaiteResponse.ok(memories))
     } catch (error) {
         res.status(500).json(ChaiteResponse.fail(null, error.message))
+    }
+})
+
+// DELETE /personal - 按明确范围清除本人长期记忆，不继承旧删除入口的跨群语义
+router.delete('/personal', async (req, res) => {
+    try {
+        const { userId, scope, groupId } = req.body || {}
+        const result = memoryClearService.clearPersonalMemories({ userId, scope, groupId })
+        res.json(ChaiteResponse.ok(result))
+    } catch (error) {
+        res.status(error.statusCode === 400 ? 400 : 500).json(ChaiteResponse.fail(null, error.message))
     }
 })
 

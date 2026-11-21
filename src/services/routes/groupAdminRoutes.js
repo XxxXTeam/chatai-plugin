@@ -11,6 +11,7 @@ import { getScopeManager } from '../scope/ScopeManager.js'
 import { chatLogger } from '../../core/utils/logger.js'
 import config from '../../../config/config.js'
 import { groupSummaryPushService } from '../group/GroupSummaryPushService.js'
+import { getProactiveGroupOptions } from '../group/ProactiveChatService.js'
 import { normalizeModelList } from './channelRoutes.js'
 
 const router = express.Router()
@@ -401,16 +402,12 @@ router.get('/config', groupAdminAuth, async (req, res) => {
                     maxTokens: settings.bymMaxTokens,
                     // 主动发言（伪人扩展）
                     proactive: {
-                        enabled: settings.proactiveChatEnabled || false,
-                        probability: settings.proactiveChatProbability ?? 0.05,
-                        cooldown: settings.proactiveChatCooldown ?? 300,
-                        maxDaily: settings.proactiveChatMaxDaily ?? 10,
-                        minMessages: settings.proactiveChatMinMessages ?? 5,
-                        keywords: settings.proactiveChatKeywords || [],
-                        timeRange: {
-                            start: settings.proactiveChatTimeStart ?? 8,
-                            end: settings.proactiveChatTimeEnd ?? 23
-                        }
+                        ...getProactiveGroupOptions(config.get('proactiveChat') || {}, settings),
+                        // 保留表单的继承语义，避免保存其它设置时物化全局默认值。
+                        probability: settings.proactiveChatProbability ?? null,
+                        cooldown: settings.proactiveChatCooldown ?? null,
+                        maxDaily: settings.proactiveChatMaxDaily ?? null,
+                        keywords: settings.proactiveChatKeywords || []
                     },
                     // 回复风格
                     style: {

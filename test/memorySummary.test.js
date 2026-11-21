@@ -1,19 +1,22 @@
 import assert from 'node:assert/strict'
 import { after, before, beforeEach, test } from 'node:test'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import Database from 'better-sqlite3'
 
 import config from '../config/config.js'
-import { contextManager, extractConversationGroupId } from '../src/services/llm/ContextManager.js'
-import { LlmService } from '../src/services/llm/LlmService.js'
-import { callMemoryLLM, extractMemoryLLMText } from '../src/services/memory/llmHelper.js'
-import { memoryService } from '../src/services/memory/MemoryService.js'
-import { memorySummarizer, parseMemorySummaryResponse } from '../src/services/memory/MemorySummarizer.js'
-import { statsService } from '../src/services/stats/StatsService.js'
 import { databaseService } from '../src/services/storage/DatabaseService.js'
-import { memoryManager } from '../src/services/storage/MemoryManager.js'
-import { channelManager } from '../src/services/llm/ChannelManager.js'
 
-let db
+/** Install the in-memory database before any transitive import initializes history storage. */
+const db = createTestDatabase()
+const { ContextManager, contextManager, extractConversationGroupId } =
+    await import('../src/services/llm/ContextManager.js')
+const { LlmService } = await import('../src/services/llm/LlmService.js')
+const { callMemoryLLM, extractMemoryLLMText } = await import('../src/services/memory/llmHelper.js')
+const { memoryService } = await import('../src/services/memory/MemoryService.js')
+const { memorySummarizer, parseMemorySummaryResponse } = await import('../src/services/memory/MemorySummarizer.js')
+const { statsService } = await import('../src/services/stats/StatsService.js')
+const { memoryManager } = await import('../src/services/storage/MemoryManager.js')
+const { channelManager } = await import('../src/services/llm/ChannelManager.js')
 
 function insertMemory({ userId = 'user-1', groupId = null, category = 'profile', content, confidence = 0.8 }) {
     return db
@@ -27,8 +30,8 @@ function insertMemory({ userId = 'user-1', groupId = null, category = 'profile',
         .run(userId, groupId, category, content, confidence, Date.now(), Date.now()).lastInsertRowid
 }
 
-before(() => {
-    db = new Database(':memory:')
+function createTestDatabase() {
+    const db = new Database(':memory:')
     db.exec(`
         CREATE TABLE structured_memories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,15 +68,23 @@ before(() => {
     `)
     databaseService.db = db
     databaseService.initialized = true
+    return db
+}
+
+before(() => {
     memoryService.initialized = true
     memorySummarizer.setLLMClient(null)
     memoryManager.initialized = true
 })
 
 beforeEach(() => {
-    db.exec(
-        'DROP TRIGGER IF EXISTS fail_summary_insert; DELETE FROM structured_memories; DELETE FROM messages; DELETE FROM memories;'
-    )
+    db.exec(`
+        DROP TRIGGER IF EXISTS fail_summary_insert;
+        DROP TRIGGER IF EXISTS fail_summary_delete;
+        DELETE FROM structured_memories;
+        DELETE FROM messages;
+        DELETE FROM memories;
+    `)
 })
 
 after(() => {
@@ -518,7 +529,10 @@ test('频道会话总结把完整 qg 群标识传给渠道选择', async () => {
     }
 
     try {
-        assert.equal(await contextManager.summarizeConversation(conversationId), true)
+        assert.equal(
+            await contextManager.summarizeConversation(conversationId, { retainMessagesAfterSummary: 0 }),
+            true
+        )
         // 渠道选择传给 getChatClient 的 groupId 必须为完整频道标识
         assert.equal(receivedGroupId, 'qg_guild-channel')
         const remaining = databaseService.getMessages(conversationId, 100)
@@ -527,4 +541,117 @@ test('频道会话总结把完整 qg 群标识传给渠道选择', async () => {
     } finally {
         LlmService.getChatClient = originalGetChatClient
     }
+})
+
+function saveSummaryFixtureMessage(conversationId, id, timestamp = 1000) {
+    databaseService.saveMessage(conversationId, {
+        id,
+        role: 'user',
+        content: `Marker [${id}]: This message is long enough to be part of a conversation summary.`,
+        timestamp,
+        metadata: { fixture: id }
+    })
+}
+
+function readSummaryFixtureRows(conversationId) {
+    return db.prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY timestamp, id').all(conversationId)
+}
+
+function mockConversationSummaryModel(t, onSend = () => {}) {
+    t.mock.method(channelManager, 'getBestChannel', () => null)
+    t.mock.method(LlmService, 'getChatClient', async () => ({
+        sendMessage: async (message, options) => {
+            assert.equal(db.inTransaction, false)
+            assert.equal(options.disableHistorySave, true)
+            await nextTurn()
+            await onSend(message)
+            return { contents: [{ type: 'text', text: '会话摘要' }] }
+        }
+    }))
+}
+
+test('自动摘要按配置保留最近消息，原子写回后顺序不受相同时间戳影响', async t => {
+    const conversationId = 'user:summary-order'
+    const otherConversationId = 'user:other-conversation'
+    for (const id of ['oldest', 'old-1', 'old-2', 'recent-1', 'recent-2']) {
+        saveSummaryFixtureMessage(conversationId, id)
+        if (id === 'old-1') saveSummaryFixtureMessage(otherConversationId, 'other')
+    }
+    const original = readSummaryFixtureRows(conversationId)
+    const other = readSummaryFixtureRows(otherConversationId)
+    const originalGet = config.get.bind(config)
+    t.mock.method(config, 'get', key =>
+        key === 'context.autoSummarize'
+            ? { enabled: true, maxMessagesBefore: 5, retainMessagesAfterSummary: 2, windowMessages: 2 }
+            : originalGet(key)
+    )
+    let prompt
+    mockConversationSummaryModel(t, message => {
+        prompt = message.content[0].text
+    })
+
+    await new ContextManager().runAutoSummarize()
+
+    const [summary, ...retained] = readSummaryFixtureRows(conversationId)
+    assert.deepEqual(retained, original.slice(-2))
+    assert.deepEqual(readSummaryFixtureRows(otherConversationId), other)
+    assert.equal(summary.timestamp, original[2].timestamp)
+    const [firstMessage] = databaseService.getMessages(conversationId)
+    assert.equal(firstMessage.metadata?.summarized, true)
+    assert.equal(firstMessage.content[0].text, '【对话已总结】\n会话摘要')
+    assert.match(prompt, /\[old-1\][\s\S]*\[old-2\]/)
+    assert.doesNotMatch(prompt, /\[(oldest|recent-1|recent-2)\]/)
+})
+
+test('模型等待期间追加历史时放弃写回，保留新旧行供下次摘要', async t => {
+    const conversationId = 'user:summary-append'
+    saveSummaryFixtureMessage(conversationId, 'old-1')
+    saveSummaryFixtureMessage(conversationId, 'old-2')
+    const original = readSummaryFixtureRows(conversationId)
+    mockConversationSummaryModel(t, () => saveSummaryFixtureMessage(conversationId, 'late', 999))
+
+    assert.equal(await contextManager.summarizeConversation(conversationId, { retainMessagesAfterSummary: 1 }), false)
+    const [late, ...unchanged] = readSummaryFixtureRows(conversationId)
+    assert.equal(JSON.parse(late.content).id, 'late')
+    assert.deepEqual(unchanged, original)
+})
+
+for (const recreate of [false, true]) {
+    test(`模型等待期间清空会话${recreate ? '并以相同内容重建' : ''}后不写回旧摘要`, async t => {
+        const conversationId = 'user:summary-clear'
+        const writeMessages = () => {
+            saveSummaryFixtureMessage(conversationId, 'old-1')
+            saveSummaryFixtureMessage(conversationId, 'old-2')
+        }
+        writeMessages()
+        const original = readSummaryFixtureRows(conversationId)
+        let afterClear
+        mockConversationSummaryModel(t, () => {
+            databaseService.deleteConversation(conversationId)
+            if (recreate) writeMessages()
+            afterClear = readSummaryFixtureRows(conversationId)
+            if (recreate) assert.notEqual(afterClear[0].id, original[0].id)
+        })
+
+        assert.equal(
+            await contextManager.summarizeConversation(conversationId, { retainMessagesAfterSummary: 1 }),
+            false
+        )
+        assert.deepEqual(readSummaryFixtureRows(conversationId), afterClear)
+    })
+}
+
+test('会话摘要裁剪失败时，摘要替换与原始历史一起回滚', async t => {
+    const conversationId = 'user:summary-rollback'
+    for (const id of ['old-1', 'old-2', 'recent']) saveSummaryFixtureMessage(conversationId, id)
+    const original = readSummaryFixtureRows(conversationId)
+    db.exec(`
+        CREATE TRIGGER fail_summary_delete BEFORE DELETE ON messages BEGIN
+            SELECT RAISE(ABORT, 'forced summary delete failure');
+        END;
+    `)
+    mockConversationSummaryModel(t)
+
+    assert.equal(await contextManager.summarizeConversation(conversationId, { retainMessagesAfterSummary: 1 }), false)
+    assert.deepEqual(readSummaryFixtureRows(conversationId), original)
 })

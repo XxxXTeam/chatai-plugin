@@ -3,6 +3,8 @@
  * 统一使用 MemoryService（structured_memories 表）
  */
 
+import { resolveMemoryScope } from './memoryScope.js'
+
 /** 记忆查询默认返回数量 */
 const DEFAULT_MEMORY_LIMIT = 20
 
@@ -30,38 +32,16 @@ function clampLimit(value, fallback) {
     return Math.min(num, MAX_MEMORY_LIMIT)
 }
 
-function resolveUserId(args, ctx) {
-    const e = ctx.getEvent()
-    return args.user_id || e?.user_id?.toString()
-}
-
 /**
- * 校验记忆归属：只允许操作当前会话用户自己的记忆
- * 归属主体取自事件上下文而非 args.user_id，否则调用方传入任意 user_id 即可绕过
- * 无事件上下文（管理面板等可信内部调用）时不作限制
+ * 校验指定记忆是否属于当前会话用户和群作用域。
  * @param {Object} memoryService - MemoryService 实例
  * @param {number|string} memoryId - 记忆 ID
- * @param {Object} ctx - MCP 上下文
- * @returns {Promise<{ok: boolean, error?: string, memory?: Object}>} 校验结果
+ * @param {{userId: string, groupId: string|null}} scope - 已确认的会话作用域
+ * @returns {Promise<boolean>} 是否属于该作用域
  */
-async function assertMemoryOwnership(memoryService, memoryId, ctx) {
+async function hasMemoryOwnership(memoryService, memoryId, { userId, groupId }) {
     const memory = await memoryService.getMemoryById(memoryId)
-    if (!memory) {
-        return { ok: false, error: `记忆不存在: ${memoryId}` }
-    }
-
-    const eventUserId = ctx.getEvent()?.user_id?.toString()
-    if (!eventUserId) return { ok: true, memory }
-
-    if (String(memory.userId) !== eventUserId) {
-        return { ok: false, error: '无权操作他人的记忆' }
-    }
-    return { ok: true, memory }
-}
-
-function resolveGroupId(args, ctx) {
-    const e = ctx.getEvent()
-    return args.group_id || e?.group_id?.toString() || null
+    return !!memory && memory.userId === userId && memory.groupId === groupId
 }
 
 const TYPE_TO_CATEGORY = {
@@ -83,8 +63,8 @@ export const memoryTools = [
             type: 'object',
             properties: {
                 content: { type: 'string', description: '要保存的记忆内容' },
-                user_id: { type: 'string', description: '用户QQ号（不填则使用当前用户）' },
-                group_id: { type: 'string', description: '群号（不填则使用当前群）' },
+                user_id: { type: 'string', description: '可选约束，必须与当前会话用户一致' },
+                group_id: { type: 'string', description: '可选约束，必须与当前会话群一致' },
                 category: {
                     type: 'string',
                     description: '记忆分类',
@@ -97,11 +77,9 @@ export const memoryTools = [
         },
         handler: async (args, ctx) => {
             try {
+                const { userId, groupId, error } = resolveMemoryScope(ctx, args)
+                if (error) return { success: false, error }
                 const memoryService = await getMemoryService()
-                const userId = resolveUserId(args, ctx)
-                if (!userId) return { success: false, error: '无法确定用户' }
-
-                const groupId = resolveGroupId(args, ctx)
                 const category = TYPE_TO_CATEGORY[args.category] || args.category || 'custom'
                 const confidence = args.importance ? Math.min(args.importance / 10, 1) : 0.85
 
@@ -134,7 +112,7 @@ export const memoryTools = [
         inputSchema: {
             type: 'object',
             properties: {
-                user_id: { type: 'string', description: '用户QQ号（不填则使用当前用户）' },
+                user_id: { type: 'string', description: '可选约束，必须与当前会话用户一致' },
                 category: {
                     type: 'string',
                     description: '按分类筛选（profile/preference/event/relation/topic/custom）'
@@ -150,11 +128,9 @@ export const memoryTools = [
         },
         handler: async (args, ctx) => {
             try {
+                const { userId, groupId, error } = resolveMemoryScope(ctx, args)
+                if (error) return { success: false, error }
                 const memoryService = await getMemoryService()
-                const userId = resolveUserId(args, ctx)
-                if (!userId) return { success: false, error: '无法确定用户' }
-
-                const groupId = resolveGroupId(args, ctx)
                 let memories
 
                 const limit = clampLimit(args.limit, DEFAULT_MEMORY_LIMIT)
@@ -163,6 +139,7 @@ export const memoryTools = [
                     memories = await memoryService.searchMemories(args.keyword, {
                         userId,
                         groupId,
+                        exactGroup: true,
                         category: args.category,
                         limit
                     })
@@ -200,7 +177,7 @@ export const memoryTools = [
             type: 'object',
             properties: {
                 query: { type: 'string', description: '搜索关键词，多个关键词用空格分隔' },
-                user_id: { type: 'string', description: '用户QQ号（不填则使用当前用户）' },
+                user_id: { type: 'string', description: '可选约束，必须与当前会话用户一致' },
                 category: { type: 'string', description: '限定搜索分类' },
                 limit: {
                     type: 'integer',
@@ -213,14 +190,13 @@ export const memoryTools = [
         },
         handler: async (args, ctx) => {
             try {
+                const { userId, groupId, error } = resolveMemoryScope(ctx, args)
+                if (error) return { success: false, error }
                 const memoryService = await getMemoryService()
-                const userId = resolveUserId(args, ctx)
-                if (!userId) return { success: false, error: '无法确定用户' }
-
-                const groupId = resolveGroupId(args, ctx)
                 let results = await memoryService.searchMemories(args.query, {
                     userId,
                     groupId,
+                    exactGroup: true,
                     category: args.category,
                     limit: clampLimit(args.limit, DEFAULT_SEARCH_LIMIT)
                 })
@@ -261,7 +237,7 @@ export const memoryTools = [
 
     {
         name: 'delete_user_memory',
-        description: '删除指定的用户记忆。只能删除当前会话用户自己的记忆。',
+        description: '删除当前会话作用域内、属于当前用户的指定记忆。',
         inputSchema: {
             type: 'object',
             properties: {
@@ -271,16 +247,15 @@ export const memoryTools = [
         },
         handler: async (args, ctx) => {
             try {
+                const scope = resolveMemoryScope(ctx, args)
+                if (scope.error) return { success: false, error: scope.error }
                 const memoryService = await getMemoryService()
-
-                // deleteMemory 只按 ID 删除且恒返回 true，缺少归属校验时任意用户都能删他人记忆
-                const ownership = await assertMemoryOwnership(memoryService, args.memory_id, ctx)
-                if (!ownership.ok) {
-                    return { success: false, error: ownership.error }
+                if (!(await hasMemoryOwnership(memoryService, args.memory_id, scope))) {
+                    return { success: false, error: '当前会话作用域内没有此记忆' }
                 }
 
                 await memoryService.deleteMemory(args.memory_id, false)
-                return { success: true, memory_id: args.memory_id, user_id: ownership.memory.userId }
+                return { success: true, memory_id: args.memory_id, user_id: scope.userId }
             } catch (err) {
                 return { success: false, error: `删除记忆失败: ${err.message}` }
             }
@@ -289,7 +264,7 @@ export const memoryTools = [
 
     {
         name: 'update_user_memory',
-        description: '更新已有的记忆内容。当用户纠正或补充之前的信息时调用。只能更新当前会话用户自己的记忆。',
+        description: '更新当前会话作用域内、属于当前用户的记忆内容。当用户纠正或补充之前的信息时调用。',
         inputSchema: {
             type: 'object',
             properties: {
@@ -302,7 +277,8 @@ export const memoryTools = [
         },
         handler: async (args, ctx) => {
             try {
-                const memoryService = await getMemoryService()
+                const scope = resolveMemoryScope(ctx, args)
+                if (scope.error) return { success: false, error: scope.error }
                 const updates = {}
                 if (args.content) updates.content = args.content
                 if (args.category) updates.category = args.category
@@ -312,10 +288,9 @@ export const memoryTools = [
                     return { success: false, error: '没有要更新的字段' }
                 }
 
-                // updateMemory 只按 ID 更新，缺少归属校验时任意用户都能改他人记忆
-                const ownership = await assertMemoryOwnership(memoryService, args.memory_id, ctx)
-                if (!ownership.ok) {
-                    return { success: false, error: ownership.error }
+                const memoryService = await getMemoryService()
+                if (!(await hasMemoryOwnership(memoryService, args.memory_id, scope))) {
+                    return { success: false, error: '当前会话作用域内没有此记忆' }
                 }
 
                 // updateMemory 在 ID 不存在或无可用字段时返回 null，必须检查返回值

@@ -12,9 +12,11 @@ import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import config from '../../config/config.js'
 import { McpClient } from './McpClient.js'
+import { McpOAuthClient } from './McpOAuthClient.js'
 import { builtinMcpServer, setBuiltinToolContext, resolveDangerousTools } from './BuiltinMcpServer.js'
 import { getToolIdentity as getAdapterToolIdentity } from '../core/adapters/tooling.js'
 import { sanitizeToolResultForLog } from '../core/utils/toolResult.js'
+import { isContextBoundMemoryTool } from './tools/memoryScope.js'
 import {
     MCP_PROMPT_METADATA_FIELDS,
     MCP_RESOURCE_METADATA_FIELDS,
@@ -332,6 +334,10 @@ export class McpManager {
         this.initPromise = null
         /** @type {Map<string, Promise>} 服务器连接 Promise（用于防止同名服务器并发连接） */
         this.serverConnectPromises = new Map()
+        this.serverRetryTimers = new Map()
+        this.serverRetryAttempts = new Map()
+        this.serverGenerations = new Map()
+        this.pendingClients = new Map()
         /** @type {Object} 服务器配置 */
         this.serversConfig = { servers: {} }
         /** @type {string} MCP 服务器配置文件 */
@@ -342,6 +348,12 @@ export class McpManager {
         this.clientFactory = options.clientFactory || (clientConfig => new McpClient(clientConfig))
         /** @type {Object} 可注入日志实现 */
         this.configLogger = options.logger || logger
+        this.oauth =
+            options.oauth ||
+            new McpOAuthClient({
+                getPublicUrl: () => config.get('web.publicUrl'),
+                getMountPath: () => config.get('web.mountPath') || '/chatai'
+            })
         /** @type {Promise<number>|null} JS 工具单飞重载 */
         this.jsToolsReloadPromise = null
         /** @type {number} 工具注册表版本 */
@@ -505,6 +517,13 @@ export class McpManager {
      * @returns {Promise<{success: boolean, tools: number, servers: number}>}
      */
     async reinit() {
+        for (const name of new Set([...this.serverRetryTimers.keys(), ...this.pendingClients.keys()])) {
+            this.cancelServerRetry(name)
+            await this.pendingClients
+                .get(name)
+                ?.disconnect()
+                .catch(() => {})
+        }
         logger.info('[MCP] 开始完全重新初始化...')
 
         // 停止文件监听器
@@ -648,6 +667,7 @@ export class McpManager {
                     await this.connectServer(name, servers[name])
                     return { name, success: true }
                 } catch (error) {
+                    this.scheduleServerRetry(name, servers[name], error)
                     logger.error(`[MCP] Failed to load server ${name}:`, error.message)
                     return { name, success: false, error: error.message }
                 }
@@ -731,7 +751,9 @@ export class McpManager {
             await this.serverConnectPromises.get(name)
         }
 
-        const connectPromise = this._connectServer(name, serverConfig)
+        this.cancelServerRetry(name)
+        const generation = this.serverGenerations.get(name)
+        const connectPromise = this._connectServer(name, serverConfig, generation)
         this.serverConnectPromises.set(name, connectPromise)
         try {
             return await connectPromise
@@ -742,7 +764,60 @@ export class McpManager {
         }
     }
 
-    async _connectServer(name, serverConfig) {
+    /** 取消重试和过期连接，防止删除后的旧客户端重新注册工具。 */
+    cancelServerRetry(name) {
+        clearTimeout(this.serverRetryTimers.get(name))
+        this.serverRetryTimers.delete(name)
+        this.serverGenerations.set(name, (this.serverGenerations.get(name) || 0) + 1)
+    }
+
+    /** 插件停止时取消后台恢复，并使尚未完成的连接结果失效。 */
+    async close() {
+        for (const name of new Set([
+            ...this.serverRetryTimers.keys(),
+            ...this.pendingClients.keys(),
+            ...this.servers.keys()
+        ])) {
+            await this.disconnectServer(name)
+        }
+        this.initialized = false
+    }
+
+    /** 已持久化服务器的暂时故障在后台退避重试，认证失败等待管理员授权。 */
+    scheduleServerRetry(name, serverConfig, error) {
+        if (
+            serverConfig?.enabled === false ||
+            serverConfig?.autoReconnect === false ||
+            this.serverRetryTimers.has(name) ||
+            error?.code === 'MCP_CANCELLED'
+        )
+            return
+        if ([401, 403].includes(error?.status) || error?.code === 'auth_required') return
+        if (!Object.hasOwn(this.serversConfig.servers || {}, name)) return
+        const generation = this.serverGenerations.get(name)
+        const attempt = (this.serverRetryAttempts.get(name) || 0) + 1
+        this.serverRetryAttempts.set(name, attempt)
+        const delay = Math.min(1000 * 2 ** Math.min(attempt - 1, 6), 60000)
+        const server = this.servers.get(name)
+        if (server)
+            Object.assign(server, { status: 'retrying', retryAttempt: attempt, nextRetryAt: Date.now() + delay })
+        const timer = setTimeout(async () => {
+            this.serverRetryTimers.delete(name)
+            if (this.serverGenerations.get(name) !== generation) return
+            const current = this.serversConfig.servers[name]
+            if (!current || current.enabled === false) return
+            try {
+                await this.connectServer(name, current)
+                this.serverRetryAttempts.delete(name)
+            } catch (failure) {
+                this.scheduleServerRetry(name, current, failure)
+            }
+        }, delay)
+        timer.unref?.()
+        this.serverRetryTimers.set(name, timer)
+    }
+
+    async _connectServer(name, serverConfig, generation) {
         let client = null
         try {
             // 规范化配置格式
@@ -766,7 +841,11 @@ export class McpManager {
             // 既有连接必须在自引用判断前断开；否则把在线服务器更新为自引用配置时，
             // 会持久化新配置却继续运行旧客户端和旧工具。
             if (this.servers.has(name)) {
-                await this.disconnectServer(name)
+                await this.disconnectServer(name, { preserveRetry: true })
+            }
+            if (normalizedConfig.enabled === false) {
+                this.servers.set(name, { status: 'disabled', config: normalizedConfig, tools: [] })
+                return { success: true, tools: 0, disabled: true }
             }
 
             /*
@@ -791,6 +870,17 @@ export class McpManager {
             }
 
             client = this.clientFactory(normalizedConfig)
+            const hasStaticAuth = Object.keys(normalizedConfig.headers || {}).some(
+                key => key.toLowerCase() === 'authorization'
+            )
+            if (
+                ['http', 'streamable-http', 'sse'].includes(normalizedConfig.type) &&
+                !hasStaticAuth &&
+                normalizedConfig.oauth !== false
+            ) {
+                client.httpAuthProvider = this.oauth.transport(name, normalizedConfig.url)
+            }
+            this.pendingClients.set(name, client)
             await client.connect()
             logger.debug(`[MCP] Client connected for ${name}, fetching tools...`)
 
@@ -826,6 +916,8 @@ export class McpManager {
                 }
             }
 
+            if (this.serverGenerations.get(name) !== generation)
+                throw Object.assign(new Error('Connection cancelled'), { code: 'MCP_CANCELLED' })
             this.servers.set(name, {
                 status: 'connected',
                 config: normalizedConfig,
@@ -879,6 +971,18 @@ export class McpManager {
             }
 
             logger.debug(`[MCP] Connected to server: ${name}, loaded ${tools.length} tools`)
+            this.serverRetryAttempts.delete(name)
+            client.onDisconnect = async error => {
+                if (this.servers.get(name)?.client !== client) return
+                await this.disconnectServer(name, { preserveRetry: true })
+                if (this.serverGenerations.get(name) !== generation) return
+                this.servers.set(name, {
+                    status: error?.code === 'auth_required' ? 'auth_required' : 'error',
+                    config: normalizedConfig,
+                    tools: []
+                })
+                this.scheduleServerRetry(name, normalizedConfig, error || new Error('Connection lost'))
+            }
             return {
                 success: true,
                 tools: tools.length,
@@ -894,18 +998,31 @@ export class McpManager {
                     logger.warn(`[MCP] Error cleaning failed client for ${name}: ${disconnectError.message}`)
                 }
             }
-            logger.error(`[MCP] Failed to connect to server ${name}: ${err.message}`, err.stack)
+            if (this.serverGenerations.get(name) !== generation)
+                throw Object.assign(new Error('Connection cancelled'), { code: 'MCP_CANCELLED' })
+            logger.error(
+                `[MCP] Failed to connect to server ${name}: ${err.code === 'auth_required' ? 'OAuth authorization required' : 'connection failed'}`
+            )
             this.servers.set(name, {
-                status: 'error',
+                status: err.code === 'auth_required' ? 'auth_required' : 'error',
                 config: this.normalizeServerConfig(serverConfig),
-                error: err.message,
+                error: err.code === 'auth_required' ? '需要 OAuth 授权' : '连接失败',
                 lastAttempt: Date.now()
             })
             throw err
+        } finally {
+            if (this.pendingClients.get(name) === client) this.pendingClients.delete(name)
         }
     }
 
-    async disconnectServer(name) {
+    async disconnectServer(name, { preserveRetry = false } = {}) {
+        if (!preserveRetry) {
+            this.oauth.cancel?.(name)
+            this.cancelServerRetry(name)
+            this.serverRetryAttempts.delete(name)
+            const pending = this.pendingClients.get(name)
+            if (pending) await pending.disconnect().catch(() => {})
+        }
         const server = this.servers.get(name)
         if (!server) return
 
@@ -1191,11 +1308,21 @@ export class McpManager {
 
         const currentConfig = this.loadServersConfig()
         const normalizedConfig = this.normalizeServerConfig(serverConfig)
+        let connectError = null
         try {
             await this.connectServer(name, normalizedConfig)
         } catch (error) {
-            await this.cleanupFailedServer(name)
-            throw error
+            // 首次连接失败（地址暂不可达、超时或需要授权）也保留录入配置，
+            // 让服务器卡片可见并进入后台恢复，而不是把用户刚填的地址直接丢弃。
+            connectError = error
+            if (!this.servers.has(name)) {
+                this.servers.set(name, {
+                    status: error.code === 'auth_required' ? 'auth_required' : 'error',
+                    config: normalizedConfig,
+                    tools: [],
+                    error: error.code === 'auth_required' ? '需要 OAuth 授权' : '连接失败，等待后台重试'
+                })
+            }
         }
 
         const nextConfig = normalizeServersDocument(currentConfig)
@@ -1205,6 +1332,9 @@ export class McpManager {
         } catch (error) {
             await this.cleanupFailedServer(name)
             throw error
+        }
+        if (connectError && connectError.code !== 'auth_required') {
+            this.scheduleServerRetry(name, normalizedConfig, connectError)
         }
         return this.getServer(name)
     }
@@ -1230,6 +1360,17 @@ export class McpManager {
         try {
             await this.connectServer(name, normalizedConfig)
         } catch (operationError) {
+            if (operationError.code === 'auth_required') {
+                const pendingConfig = normalizeServersDocument(currentConfig)
+                pendingConfig.servers[name] = normalizedConfig
+                try {
+                    this.saveServersConfig(pendingConfig)
+                } catch (saveError) {
+                    await this.restoreServerSnapshot(name, serverSnapshot, oldConfig)
+                    throw saveError
+                }
+                return this.getServer(name)
+            }
             let restoreError = null
             try {
                 await this.restoreServerSnapshot(name, serverSnapshot, oldConfig)
@@ -1287,6 +1428,7 @@ export class McpManager {
             this.throwMutationError('删除 MCP 服务器配置', operationError, restoreError)
         }
 
+        this.oauth.remove(name)
         return true
     }
 
@@ -1433,10 +1575,16 @@ export class McpManager {
      */
     getServers() {
         const servers = []
+        const oauthStates = this.oauth.states?.() || new Map()
         for (const [name, info] of this.servers) {
             servers.push({
                 name,
                 status: info.status,
+                oauth: oauthStates.get(name)?.authorized === true,
+                oauthDetected: info.status === 'auth_required' || oauthStates.get(name)?.detected === true,
+                authorization: this.oauth.pending?.(name) || undefined,
+                retryAttempt: info.retryAttempt,
+                nextRetryAt: info.nextRetryAt,
                 type: info.config?.type || 'stdio',
                 toolsCount: info.tools?.length || 0,
                 resourcesCount: info.resources?.length || 0,
@@ -1458,10 +1606,16 @@ export class McpManager {
     getServer(name) {
         const server = this.servers.get(name)
         if (!server) return null
+        const oauthState = (this.oauth.states?.() || new Map()).get(name) || {}
 
         return {
             name,
             status: server.status,
+            oauth: oauthState.authorized === true,
+            oauthDetected: server.status === 'auth_required' || oauthState.detected === true,
+            authorization: this.oauth.pending?.(name) || undefined,
+            retryAttempt: server.retryAttempt,
+            nextRetryAt: server.nextRetryAt,
             type: server.config?.type || 'stdio',
             config: server.config,
             tools: server.tools || [],
@@ -1700,8 +1854,15 @@ export class McpManager {
             return await recordPolicyFailure(result, '危险工具未启用')
         }
 
+        const useBuiltin =
+            tool.isBuiltin ||
+            tool.isJsTool ||
+            tool.isCustom ||
+            tool.serverName === 'builtin' ||
+            tool.serverName === 'custom-tools'
+        const allowCache = options.useCache && !(useBuiltin && isContextBoundMemoryTool(name))
         const cacheScope = options.serverName || options.server_label || options.server_name || tool.serverName || ''
-        if (options.useCache) {
+        if (allowCache) {
             const cacheKey = `${cacheScope}:${name}:${JSON.stringify(normalizedArgs)}`
             const cached = this.toolResultCache.get(cacheKey)
             if (cached && Date.now() - cached.timestamp < (options.cacheTTL || 60000)) {
@@ -1715,13 +1876,6 @@ export class McpManager {
         try {
             const argsPreview = this.truncateArgs(normalizedArgs)
             logger.debug(`[MCP] Calling: ${name} ${argsPreview}`)
-            const useBuiltin =
-                tool.isBuiltin ||
-                tool.isJsTool ||
-                tool.isCustom ||
-                tool.serverName === 'builtin' ||
-                tool.serverName === 'custom-tools'
-
             let result
             if (useBuiltin) {
                 // 没有请求上下文时显式传 null；BuiltinMcpServer 会创建隔离上下文，
@@ -1752,7 +1906,7 @@ export class McpManager {
                 result?.permissionDenied === true ||
                 result?.toolDisabled === true
 
-            if (options.useCache && !isResultError) {
+            if (allowCache && !isResultError) {
                 const cacheKey = `${cacheScope}:${name}:${JSON.stringify(normalizedArgs)}`
                 this.toolResultCache.set(cacheKey, {
                     result,
@@ -1769,6 +1923,13 @@ export class McpManager {
         } catch (error) {
             addLog({ result: null, success: false, error })
             await recordDetail({ result: null, success: false, error })
+            if (error?.code === 'auth_required' && tool.serverName && tool.serverName !== 'builtin') {
+                const server = this.servers.get(tool.serverName)
+                if (server) {
+                    await this.disconnectServer(tool.serverName)
+                    this.servers.set(tool.serverName, { status: 'auth_required', config: server.config, tools: [] })
+                }
+            }
             logger.error(`[MCP] Tool call failed: ${name}`, error)
             throw error
         }

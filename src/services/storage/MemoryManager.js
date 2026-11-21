@@ -563,9 +563,11 @@ export class MemoryManager {
     /**
      * 获取群聊上下文
      * @param {string} groupId - 群ID
+     * @param {Object} [options] - 查询选项
+     * @param {boolean} [options.exactUserPrefix=false] - 按字面群标识匹配用户记忆
      * @returns {Object} 群聊记忆
      */
-    async getGroupContext(groupId) {
+    async getGroupContext(groupId, { exactUserPrefix = false } = {}) {
         await this.init()
 
         const result = {
@@ -582,7 +584,9 @@ export class MemoryManager {
             result.relations = databaseService.getMemories(`group:${groupId}:relations`, 20)
 
             // 获取群内用户记忆（按前缀查询）
-            result.userInfos = databaseService.getMemoriesByPrefix(`group:${groupId}:user:`, 30)
+            result.userInfos = databaseService.getMemoriesByPrefix(`group:${groupId}:user:`, 30, {
+                exact: exactUserPrefix
+            })
         } catch (error) {
             logger.debug(`[MemoryManager] 获取群 ${groupId} 上下文失败:`, error.message)
         }

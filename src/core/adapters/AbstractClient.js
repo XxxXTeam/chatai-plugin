@@ -1945,15 +1945,19 @@ export class AbstractClient {
      * @param {UserMessage | undefined} message
      * @param {SendMessageOption | Partial<SendMessageOption>} options
      * @param {{conversationId: string, message: UserMessage}} [requestAnchor] - 仅内部工具递归传递，不写入 options 或历史
+     * @param {HistoryMessage[]} [turnHistory] - 禁用历史读取时使用的同轮消息，仅内部工具递归传递
      * @returns {Promise<ModelResponse>}
      */
-    async sendMessage(message, options, requestAnchor) {
+    async sendMessage(message, options, requestAnchor, turnHistory) {
         const debug = this.context.chaite?.getGlobalConfig?.()?.getDebug()
         options = SendMessageOption.create(options)
         const hasTransientContext =
             Array.isArray(options.transientContextMessages) && options.transientContextMessages.length > 0
         // 新消息开始新的请求；锚点只活在这次递归调用栈，不随 options 复用。
-        if (message !== undefined) requestAnchor = undefined
+        if (message !== undefined) {
+            requestAnchor = undefined
+            turnHistory = options.disableHistoryRead ? [] : undefined
+        }
         if (options.toolChoice === undefined && this.options.toolChoice !== undefined) {
             options.toolChoice = this.options.toolChoice
         }
@@ -1965,7 +1969,7 @@ export class AbstractClient {
             const apiKey = await getKey(this.apiKey, this.multipleKeyStrategy)
             let histories
             if (options.disableHistoryRead) {
-                histories = []
+                histories = turnHistory ? structuredClone(turnHistory) : []
             } else if (message !== undefined && Array.isArray(options.prebuiltHistory)) {
                 // 首轮：消费上层已筛选/标注的历史，避免重新读取并绕过配置
                 histories = options.prebuiltHistory.slice()
@@ -2012,7 +2016,9 @@ export class AbstractClient {
 
                 if (!this.isEffectivelyEmptyMessage(thisRequestMsg)) {
                     histories.push(thisRequestMsg)
-                    if (hasTransientContext && thisRequestMsg.role === 'user') {
+                    if (turnHistory) {
+                        turnHistory.push(structuredClone(thisRequestMsg))
+                    } else if (hasTransientContext && thisRequestMsg.role === 'user') {
                         requestAnchor = {
                             conversationId: options.conversationId,
                             message: structuredClone(thisRequestMsg)
@@ -2059,6 +2065,9 @@ export class AbstractClient {
             if (this.shouldPersistHistory(modelResponse)) {
                 const filteredResponse = this.filterToolCallJsonFromResponse(modelResponse)
                 if (filteredResponse.content?.length > 0 || filteredResponse.toolCalls?.length > 0) {
+                    if (turnHistory && modelResponse.toolCalls?.length > 0) {
+                        turnHistory.push(structuredClone(filteredResponse))
+                    }
                     await this.historyManager.saveHistory(filteredResponse, options.conversationId)
                 }
             }
@@ -2117,6 +2126,7 @@ export class AbstractClient {
                     parentId: options.parentMessageId
                 }
                 options.parentMessageId = tcMsgId
+                if (turnHistory) turnHistory.push(structuredClone(toolCallResultMessage))
                 await this.historyManager.saveHistory(toolCallResultMessage, options.conversationId)
                 const identicalThreshold =
                     this.toolCallLimitConfig?.maxConsecutiveIdenticalCalls ||
@@ -2135,7 +2145,7 @@ export class AbstractClient {
                 }
 
                 // 递归继续对话
-                return await this.sendMessage(undefined, options, requestAnchor)
+                return await this.sendMessage(undefined, options, requestAnchor, turnHistory)
             }
 
             // 无工具调用，重置追踪状态

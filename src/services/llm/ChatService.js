@@ -9,6 +9,7 @@ const logger = chatLogger
 import { LlmService } from './LlmService.js'
 import { imageService } from '../media/ImageService.js'
 import { contextManager, buildGroupEnvironmentPrompt, AUTO_CLEAN_NOTICE } from './ContextManager.js'
+import { buildGroupAttention } from './GroupAttention.js'
 import { channelManager } from './ChannelManager.js'
 import historyManager from '../../core/utils/history.js'
 import config from '../../../config/config.js'
@@ -65,6 +66,17 @@ const ensureScopeManager = async () => {
  */
 export class ChatService {
     /**
+     * 复用已有键规范，并保持平台用户标识完整。
+     * @param {Object} options - 用户、群及当前事件
+     * @returns {{userId: string, groupId: string|number|null, conversationId: string}} 会话作用域
+     */
+    resolveConversation({ userId, groupId, event }) {
+        userId = String(event?.user_id ?? event?.sender?.user_id ?? userId ?? '').trim()
+        groupId = groupId || event?.group_id || event?.data?.group_id || null
+        return { userId, groupId, conversationId: contextManager.getConversationId(userId, groupId) }
+    }
+
+    /**
      * 发送聊天消息
      *
      * @param {Object} options - 消息选项
@@ -86,33 +98,20 @@ export class ChatService {
      * @throws {Error} 当 userId 未提供或模型未配置时抛出错误
      */
     async sendMessage(options) {
-        const fullUserId = String(options.userId || '')
-        const pureUserId = fullUserId
-        const groupId = options.groupId || options.event?.group_id || options.event?.data?.group_id || null
-        const conversationId = groupId ? `group:${groupId}` : contextManager.getConversationId(pureUserId, null)
+        const scope = this.resolveConversation(options)
+        const { conversationId, groupId, userId } = scope
         const { release: releaseLock } = await contextManager.acquireLock(`chat:${conversationId}`, 1800000)
 
         try {
-            return await this._sendMessageImpl(options)
+            return await this._sendMessageImpl(options, scope)
         } catch (error) {
             const autoCleanConfig = config.get('features.autoCleanOnError')
             const autoCleanEnabled = autoCleanConfig?.enabled === true
 
             if (autoCleanEnabled) {
                 try {
-                    const historyManager = (await import('../../core/utils/history.js')).default
-                    const currentConversationId = contextManager.getConversationId(pureUserId, groupId)
-                    const legacyConversationId = groupId ? `group:${groupId}:user:${pureUserId}` : `user:${pureUserId}`
-                    await historyManager.deleteConversation(currentConversationId)
-                    await contextManager.cleanContext(currentConversationId)
-
-                    // 删除旧格式（如果不同）
-                    if (legacyConversationId !== currentConversationId) {
-                        await historyManager.deleteConversation(legacyConversationId)
-                        await contextManager.cleanContext(legacyConversationId)
-                    }
-
-                    logger.debug(`[ChatService] 自动结清完成: pureUserId=${pureUserId}, groupId=${groupId}`)
+                    await this._clearConversation(conversationId, groupId)
+                    logger.debug(`[ChatService] 自动结清完成: userId=${userId}, groupId=${groupId}`)
 
                     // 向用户回复结清提示（检查 notifyUser 配置）
                     if (autoCleanConfig?.notifyUser !== false && options.event && options.event.reply) {
@@ -137,7 +136,7 @@ export class ChatService {
     /**
      * sendMessage的内部实现
      */
-    async _sendMessageImpl(options) {
+    async _sendMessageImpl(options, { conversationId, groupId, userId: cleanUserId }) {
         const {
             userId,
             message,
@@ -184,13 +183,6 @@ export class ChatService {
         // 初始化服务
         await contextManager.init()
 
-        // 从选项或事件中获取群组ID以实现正确隔离
-        const groupId = options.groupId || event?.group_id || event?.data?.group_id || null
-
-        // 保留协议端用户 ID 原值；QQBot OpenID 与频道 ID 可能包含下划线
-        const pureUserId = String(event?.user_id ?? event?.sender?.user_id ?? userId).trim()
-        const cleanUserId = pureUserId
-
         // 统一初始化 ScopeManager（整个方法内复用同一实例）
         const sm = await ensureScopeManager()
         if (groupId) {
@@ -229,17 +221,6 @@ export class ChatService {
                     `[ChatService] 群 ${groupId} 配置了 ${groupChannelConfig.independentChannels.length} 个独立渠道 (${enabledCount} 个启用)`
                 )
             }
-        }
-
-        // 群聊：始终使用共享的群组上下文 group:${groupId}
-        // 用户独立上下文通过 personalContext 注入 system prompt，而非隔离历史
-        let conversationId
-        if (groupId) {
-            conversationId = `group:${groupId}`
-            logger.debug(`[ChatService] 群聊共享上下文: ${conversationId}`)
-        } else {
-            // 私聊：使用用户独立上下文
-            conversationId = contextManager.getConversationId(cleanUserId, null)
         }
 
         // 构建消息内容
@@ -373,10 +354,13 @@ export class ChatService {
             source_type: groupId ? 'group' : 'private',
             ...(groupId && { group_id: groupId })
         }
-        // 如果 skipHistory 为 true，跳过历史记录（用于事件响应等不需要上下文的场景）
-        // 增加历史记录数量以改善上下文理解，从20条增加到30条
+        const groupContextSharingEnabled = config.get('context.groupContextSharing') !== false
+        const disableHistoryRead =
+            skipHistory ||
+            config.get('context.autoContext.enabled') === false ||
+            Boolean(groupId && !groupContextSharingEnabled)
         const historyLimit = config.get('context.autoContext.maxHistoryMessages') || 30
-        let history = skipHistory ? [] : await contextManager.getContextHistory(conversationId, historyLimit)
+        let history = disableHistoryRead ? [] : await contextManager.getContextHistory(conversationId, historyLimit)
 
         // 获取默认预设配置
         await presetManager.init()
@@ -958,9 +942,9 @@ export class ChatService {
             }
             return true
         })
-        const groupContextSharingEnabled = config.get('context.groupContextSharing') !== false
         const isolation = contextManager.getIsolationMode()
         if (groupId && !isolation.groupUserIsolation && groupContextSharingEnabled) {
+            if (!disableHistoryRead) appendTurnContext('\n\n' + buildGroupAttention(validHistory, event))
             validHistory = contextManager.buildLabeledContext(validHistory)
 
             // 当前用户信息
@@ -989,7 +973,7 @@ export class ChatService {
                 })
             )
         } else if (groupId && (!groupContextSharingEnabled || isolation.groupUserIsolation)) {
-            // 群上下文传递关闭或用户隔离模式：只添加基本群信息，不传递群聊历史
+            // 不添加共享历史的成员标记；隔离模式仍可传递该成员自己的历史。
             appendTurnContext(
                 buildGroupEnvironmentPrompt({
                     groupId,
@@ -1000,11 +984,6 @@ export class ChatService {
                     mentionHint: true
                 })
             )
-
-            if (!groupContextSharingEnabled) {
-                validHistory = []
-                logger.debug(`[ChatService] 群上下文传递已禁用，不携带群聊历史`)
-            }
         }
         let messages = []
         const shouldDisableSystemPrompt = currentPreset?.disableSystemPrompt === true
@@ -1100,7 +1079,7 @@ export class ChatService {
             systemOverride: systemPrompt,
             systemPromptConfig: channelPromptState.systemPromptConfig,
             stream: useStreaming,
-            disableHistoryRead: skipHistory,
+            disableHistoryRead,
             prebuiltHistory: validHistory,
             historyLimit,
             ...(isBym ? { transientContextMessages, bymCacheTrace: true } : {}),
@@ -1180,7 +1159,7 @@ export class ChatService {
                     totalHistoryLength: validHistory.length,
                     // 隔离模式信息
                     isolationMode: isolation,
-                    hasUserLabels: groupId && !isolation.groupUserIsolation,
+                    hasUserLabels: groupId && !isolation.groupUserIsolation && groupContextSharingEnabled,
                     maxContextMessages: 20
                 }
                 // 工具列表
@@ -1608,28 +1587,23 @@ export class ChatService {
     }
 
     async clearHistory(userId, groupId = null) {
+        const conversationId = contextManager.getConversationId(userId, groupId)
+        await this._clearConversation(conversationId, groupId)
+    }
+
+    /**
+     * 仅清理选定会话及其运行状态，不删除其他隔离模式的记录。
+     * @param {string} conversationId - 已解析的会话键
+     * @param {string|number|null} groupId - 群标识
+     */
+    async _clearConversation(conversationId, groupId) {
         await contextManager.init()
-        let conversationId
-        if (groupId) {
-            conversationId = `group:${groupId}`
-        } else {
-            const cleanUserId = String(userId)
-            conversationId = contextManager.getConversationId(cleanUserId, null)
-        }
         presetManager.markContextCleared(conversationId)
         await historyManager.deleteConversation(conversationId)
         contextManager.clearSessionState(conversationId)
         contextManager.clearQueue(conversationId)
         if (groupId) {
             contextManager.clearGroupContextCache(String(groupId))
-        }
-        const legacyId = groupId ? `group:${groupId}:user:${userId}` : null
-        if (legacyId && legacyId !== conversationId) {
-            try {
-                await historyManager.deleteConversation(legacyId)
-            } catch (e) {
-                // 忽略旧格式清理错误
-            }
         }
         try {
             const { redisClient } = await import('../../core/cache/RedisClient.js')

@@ -32,12 +32,13 @@ function isStdioTransportType(type) {
 }
 
 class McpHttpError extends Error {
-    constructor(message, { status, code, data } = {}) {
+    constructor(message, { status, code, data, requestHadSessionId = false } = {}) {
         super(message)
         this.name = 'McpHttpError'
         this.status = status
         this.code = code
         this.data = data
+        this.requestHadSessionId = requestHadSessionId
     }
 }
 
@@ -363,7 +364,8 @@ export class McpClient {
 
             logger.debug(`[MCP] Connected successfully via ${this.type}`)
         } catch (error) {
-            logger.error(`[MCP] Connection failed: ${error.message}`, error.stack)
+            if (this.httpAuthProvider) logger.error('[MCP] Authenticated connection failed')
+            else logger.error(`[MCP] Connection failed: ${error.message}`, error.stack)
             throw error
         }
     }
@@ -960,6 +962,7 @@ export class McpClient {
     }
 
     async connectSSE() {
+        this.sseAuthError = null
         const { url, headers = {} } = this.config
         this.sseHeaders = headers
 
@@ -980,11 +983,14 @@ export class McpClient {
         const eventSourceOptions = {
             fetch: async (input, init) => {
                 const targetUrl = String(input)
-                const nodeFetch = await createAbortGuardedFetch()
+                const nodeFetch = this.httpAuthProvider?.fetch ?? (await createAbortGuardedFetch())
                 const response = await nodeFetch(targetUrl, {
                     ...init,
                     ...proxyService.getFetchOptions(targetUrl, 'api'),
                     headers: { ...init?.headers, ...headers }
+                }).catch(error => {
+                    if (error?.code === 'auth_required') this.sseAuthError = error
+                    throw error
                 })
                 if (response.body && typeof response.body.getReader !== 'function') {
                     // 仅对成功响应做 Web 流转换；错误响应保持原样便于 v5 读取状态
@@ -1030,6 +1036,17 @@ export class McpClient {
             }
 
             this.eventSource.onerror = () => {
+                if (this.sseAuthError && resolved) {
+                    this.handleDisconnect()
+                    return
+                }
+                if (this.sseAuthError && !resolved) {
+                    resolved = true
+                    clearTimeout(timeout)
+                    this.eventSource.close()
+                    reject(this.sseAuthError)
+                    return
+                }
                 const readyState = this.eventSource?.readyState
                 const stateNames = { 0: 'CONNECTING', 1: 'OPEN', 2: 'CLOSED' }
                 logger.warn(`[MCP] SSE error, readyState=${stateNames[readyState] || readyState}`)
@@ -1189,7 +1206,9 @@ export class McpClient {
         this.rejectPendingRequests(new Error('Connection lost'))
 
         // 只有活动客户端才允许自动重连；删除/断开后的旧实例不能再重连
-        if (shouldReconnect) {
+        if (!this.disposed && wasInitialized && typeof this.onDisconnect === 'function') {
+            Promise.resolve(this.onDisconnect(this.sseAuthError)).catch(() => {})
+        } else if (shouldReconnect) {
             this.attemptReconnect()
         }
     }
@@ -1324,6 +1343,7 @@ export class McpClient {
                     this.httpEra === 'session' &&
                     error instanceof McpHttpError &&
                     error.status === 404 &&
+                    error.requestHadSessionId &&
                     method !== 'initialize'
                 ) {
                     const protocolVersion = this.httpProtocolVersion || LATEST_SESSION_PROTOCOL_VERSION
@@ -1441,7 +1461,7 @@ export class McpClient {
         let responseText = ''
         let lastError = null
 
-        const nodeFetch = await createAbortGuardedFetch()
+        const nodeFetch = this.httpAuthProvider?.fetch ?? (await createAbortGuardedFetch())
         for (const [index, url] of messageUrls.entries()) {
             try {
                 if (notification.method !== 'ping') {
@@ -1540,7 +1560,7 @@ export class McpClient {
         let responseText = ''
         let lastError = null
 
-        const nodeFetch = await createAbortGuardedFetch()
+        const nodeFetch = this.httpAuthProvider?.fetch ?? (await createAbortGuardedFetch())
         for (const [index, url] of messageUrls.entries()) {
             if (controller.signal.aborted) {
                 lastError = lastError || new Error(`SSE request aborted before POST for ${request.method}`)
@@ -1659,14 +1679,20 @@ export class McpClient {
             headers['Mcp-Method'] = requestBody.method
             const name = requestBody.params?.name ?? requestBody.params?.uri
             if (name !== undefined) headers['Mcp-Name'] = this.encodeMcpHeaderValue(name)
-        } else if (!initialize) {
-            if (!this.httpSessionId || !this.httpProtocolVersion) {
-                throw new Error('Streamable HTTP session is not initialized')
-            }
-            headers['Mcp-Session-Id'] = this.httpSessionId
-            headers['MCP-Protocol-Version'] = this.httpProtocolVersion
         }
-        return { ...headers, ...parameterHeaders }
+        const requestHeaders = { ...headers, ...parameterHeaders }
+        if (this.httpEra === 'session') {
+            // 这两个头由协商结果决定，避免配置头夹带旧会话或覆盖协商版本。
+            for (const name of Object.keys(requestHeaders)) {
+                if (['mcp-session-id', 'mcp-protocol-version'].includes(name.toLowerCase())) delete requestHeaders[name]
+            }
+        }
+        if (this.httpEra !== 'modern' && !initialize) {
+            if (!this.httpProtocolVersion) throw new Error('Streamable HTTP session is not initialized')
+            requestHeaders['MCP-Protocol-Version'] = this.httpProtocolVersion
+            if (this.httpSessionId) requestHeaders['Mcp-Session-Id'] = this.httpSessionId
+        }
+        return requestHeaders
     }
 
     async executeHttpMessage(
@@ -1680,11 +1706,13 @@ export class McpClient {
 
         try {
             /* abortHttpRequests() 可能已中止本控制器，走带预检的包装避免未捕获异常 */
-            const nodeFetch = await createAbortGuardedFetch()
+            const nodeFetch = this.httpAuthProvider?.fetch ?? (await createAbortGuardedFetch())
+            const headers = this.buildHttpHeaders(requestBody, { initialize, parameterHeaders })
+            const requestHadSessionId = this.httpEra === 'session' && Object.hasOwn(headers, 'Mcp-Session-Id')
             const response = await nodeFetch(this.httpUrl, {
                 ...proxyService.getFetchOptions(this.httpUrl, 'api'),
                 method: 'POST',
-                headers: this.buildHttpHeaders(requestBody, { initialize, parameterHeaders }),
+                headers,
                 body: JSON.stringify(requestBody),
                 signal: controller.signal
             })
@@ -1697,14 +1725,17 @@ export class McpClient {
                 } catch {}
                 throw new McpHttpError(
                     errorBody?.error?.message || `HTTP request failed: ${response.status} ${response.statusText}`,
-                    { status: response.status, code: errorBody?.error?.code, data: errorBody?.error?.data }
+                    {
+                        status: response.status,
+                        code: errorBody?.error?.code,
+                        data: errorBody?.error?.data,
+                        requestHadSessionId
+                    }
                 )
             }
 
             if (initialize && this.httpEra === 'session') {
-                const sessionId = response.headers.get('Mcp-Session-Id')
-                if (!sessionId) throw new Error('Streamable HTTP initialize response is missing Mcp-Session-Id')
-                this.httpSessionId = sessionId
+                this.httpSessionId = response.headers.get('Mcp-Session-Id') || null
             }
             if (notification) {
                 if (response.status !== 202) {
@@ -1885,6 +1916,8 @@ export class McpClient {
     }
 
     isConnectionError(error) {
+        if (error?.code === 'oauth_refresh_unavailable') return true
+        if (error?.code === 'auth_required' || [401, 403].includes(error?.status)) return true
         const message = error?.message || ''
         return [
             'Client not connected',
@@ -2094,7 +2127,7 @@ export class McpClient {
 
     async initializeHttpSession(protocolVersion) {
         this.httpEra = 'session'
-        this.httpProtocolVersion = protocolVersion
+        this.httpProtocolVersion = null
         this.httpSessionId = null
         const result = await this.httpRequest(
             'initialize',
@@ -2440,7 +2473,7 @@ export class McpClient {
         const controller = new AbortController()
         const timer = setTimeout(() => controller.abort(), this.timeouts.terminate)
         try {
-            const nodeFetch = await createAbortGuardedFetch()
+            const nodeFetch = this.httpAuthProvider?.fetch ?? (await createAbortGuardedFetch())
             const response = await nodeFetch(this.httpUrl, {
                 ...proxyService.getFetchOptions(this.httpUrl, 'api'),
                 method: 'DELETE',
@@ -2457,7 +2490,7 @@ export class McpClient {
             }
             await response.arrayBuffer().catch(() => {})
         } catch (error) {
-            logger.debug(`[MCP] Session DELETE failed: ${error.message}`)
+            if (!this.httpAuthProvider) logger.debug(`[MCP] Session DELETE failed: ${error.message}`)
         } finally {
             clearTimeout(timer)
             if (this.httpSessionId === sessionId) this.httpSessionId = null

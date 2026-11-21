@@ -315,6 +315,7 @@ router.get('/stats/usage/recent', async (req, res) => {
 
 // GET /stats/usage/record/:id - 单条记录详情（兼容旧路径）
 router.get('/stats/usage/record/:id', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store')
     try {
         const { usageStats } = await import('../stats/UsageStats.js')
         const record = await usageStats.getRecord(req.params.id)

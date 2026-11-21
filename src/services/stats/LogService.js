@@ -7,6 +7,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+    isManagedLogFile,
+    normalizeLogType,
+    projectLogEntry,
+    projectLogError,
+    describeLogValue
+} from './LogMetadata.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -25,11 +32,16 @@ const __dirname = path.dirname(__filename)
  * // 记录工具调用
  * logService.toolCall('get_weather', { city: '北京' }, result, { duration: 100 })
  */
-class LogService {
-    constructor() {
-        this.logDir = path.join(__dirname, '../../../logs')
+export class LogService {
+    constructor({ logDir = path.join(__dirname, '../../../logs') } = {}) {
+        this.logDir = logDir
         this.maxLogFiles = 30 // 最多保留30天的日志
         this.maxFileSize = 10 * 1024 * 1024 // 单个文件最大10MB
+        this.maxTotalSize = 300 * 1024 * 1024 // 总量超限时回收最旧受管文件
+        this.retentionCheckInterval = 60 * 60 * 1000
+        this.retentionTimer = null
+        this.directoryIdentity = null
+        this.rotationSequence = 0
         this.initialized = false
         this.buffer = new Map()
         this.bufferFlushInterval = 5000 // 5秒刷新一次
@@ -43,15 +55,138 @@ class LogService {
     init() {
         if (this.initialized) return
         try {
-            if (!fs.existsSync(this.logDir)) {
-                fs.mkdirSync(this.logDir, { recursive: true })
+            fs.mkdirSync(this.logDir, { recursive: true, mode: 0o700 })
+            const stats = fs.lstatSync(this.logDir)
+            if (!stats.isDirectory() || stats.isSymbolicLink()) throw new Error('Unsafe log directory')
+            const fd = fs.openSync(
+                this.logDir,
+                fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW
+            )
+            try {
+                const opened = fs.fstatSync(fd)
+                if (opened.dev !== stats.dev || opened.ino !== stats.ino) throw new Error('Unsafe log directory')
+                fs.fchmodSync(fd, 0o700)
+                this.directoryIdentity = { dev: opened.dev, ino: opened.ino }
+            } finally {
+                fs.closeSync(fd)
             }
             this.initialized = true
             this.cleanOldLogs()
             // 启动缓冲区定时刷新
             this.startFlushTimer()
+            this.retentionTimer = setInterval(() => this.cleanOldLogs(), this.retentionCheckInterval)
+            this.retentionTimer.unref?.()
         } catch (err) {
-            console.error('[LogService] 初始化日志目录失败:', err.message)
+            this.initialized = false
+            console.error('[LogService] 初始化日志目录失败:', projectLogError(err))
+        }
+    }
+
+    /**
+     * 文件操作前拒绝被替换的日志目录。
+     */
+    checkLogDirectory() {
+        const stats = fs.lstatSync(this.logDir)
+        if (
+            !stats.isDirectory() ||
+            stats.isSymbolicLink() ||
+            !this.directoryIdentity ||
+            stats.dev !== this.directoryIdentity.dev ||
+            stats.ino !== this.directoryIdentity.ino
+        ) {
+            throw new Error('Unsafe log directory')
+        }
+    }
+
+    /**
+     * 仅打开权限受限的普通文件，拒绝符号链接、硬链接及特殊文件。
+     * @param {string} filePath
+     * @param {number} flags
+     * @returns {number}
+     */
+    openLogFile(filePath, flags = fs.constants.O_RDONLY) {
+        this.checkLogDirectory()
+        const previous = fs.lstatSync(filePath, { throwIfNoEntry: false })
+        if (previous && (!previous.isFile() || previous.isSymbolicLink() || previous.nlink !== 1)) {
+            throw new Error('Unsafe log file')
+        }
+        const fd = fs.openSync(filePath, flags | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600)
+        try {
+            this.checkLogDirectory()
+            const stats = fs.fstatSync(fd)
+            if (
+                !stats.isFile() ||
+                stats.nlink !== 1 ||
+                (previous && (stats.dev !== previous.dev || stats.ino !== previous.ino))
+            ) {
+                throw new Error('Unsafe log file')
+            }
+            fs.fchmodSync(fd, 0o600)
+            return fd
+        } catch (error) {
+            fs.closeSync(fd)
+            throw error
+        }
+    }
+
+    /**
+     * 仅列举受管普通文件，不跟随链接或操作未知文件。
+     * @returns {Array}
+     */
+    managedFiles() {
+        this.checkLogDirectory()
+        const files = []
+        for (const name of fs.readdirSync(this.logDir)) {
+            if (!isManagedLogFile(name)) continue
+            const filePath = path.join(this.logDir, name)
+            try {
+                const fd = this.openLogFile(filePath)
+                try {
+                    files.push({ name, filePath, stats: fs.fstatSync(fd) })
+                } finally {
+                    fs.closeSync(fd)
+                }
+            } catch {
+                // 已替换、链接或不可访问的文件不纳入受管集合。
+            }
+        }
+        return files
+    }
+
+    /**
+     * 按统一轮转及总量限制写入一条已投影的有界日志。
+     * @param {Object} entry
+     */
+    appendEntry(entry) {
+        const line = JSON.stringify(entry) + '\n'
+        const bytes = Buffer.byteLength(line)
+        if (bytes > this.maxFileSize || bytes > this.maxTotalSize) return
+        const filePath = this.getLogFilePath(entry.type)
+        const existing = fs.lstatSync(filePath, { throwIfNoEntry: false })
+        if (existing) {
+            const fd = this.openLogFile(filePath)
+            let size
+            try {
+                size = fs.fstatSync(fd).size
+            } finally {
+                fs.closeSync(fd)
+            }
+            if (size + bytes > this.maxFileSize) {
+                let rotatedPath
+                do {
+                    rotatedPath = filePath.slice(0, -4) + '-' + Date.now() + '-' + this.rotationSequence++ + '.log'
+                } while (fs.lstatSync(rotatedPath, { throwIfNoEntry: false }))
+                fs.renameSync(filePath, rotatedPath)
+            }
+        }
+        this.cleanOldLogs(bytes)
+        const total = this.managedFiles().reduce((sum, file) => sum + file.stats.size, 0)
+        if (total + bytes > this.maxTotalSize) return
+        const fd = this.openLogFile(filePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND)
+        try {
+            fs.writeFileSync(fd, line, 'utf8')
+        } finally {
+            fs.closeSync(fd)
         }
     }
 
@@ -73,19 +208,11 @@ class LogService {
      * 刷新缓冲区到文件
      */
     flushBuffer() {
-        for (const [type, entries] of this.buffer) {
-            if (entries.length === 0) continue
-
-            const filePath = this.getLogFilePath(type)
-            const content = entries.map(e => JSON.stringify(e) + '\n').join('')
-
-            try {
-                fs.appendFileSync(filePath, content, 'utf8')
-            } catch (err) {
-                console.error(`[LogService] 刷新 ${type} 日志失败:`, err.message)
-            }
-        }
+        const pending = [...this.buffer]
         this.buffer.clear()
+        for (const [type, entries] of pending) {
+            for (const entry of entries) this.write(type, entry?.message, entry?.data)
+        }
     }
 
     /**
@@ -94,6 +221,7 @@ class LogService {
      * @returns {string}
      */
     getLogFilePath(type = 'error') {
+        type = normalizeLogType(type)
         const date = new Date().toISOString().split('T')[0]
         return path.join(this.logDir, `${type}-${date}.log`)
     }
@@ -106,32 +234,14 @@ class LogService {
      */
     write(type, message, data = null) {
         this.init()
-
-        const timestamp = new Date().toISOString()
-        const logEntry = {
-            timestamp,
-            type,
-            message,
-            ...(data && { data })
-        }
-
-        const logLine = JSON.stringify(logEntry) + '\n'
-        const filePath = this.getLogFilePath(type)
-
+        const logEntry = projectLogEntry(type, message, data)
+        if (!this.initialized) return logEntry
         try {
-            // 检查文件大小，超过限制则轮转
-            if (fs.existsSync(filePath)) {
-                const stats = fs.statSync(filePath)
-                if (stats.size >= this.maxFileSize) {
-                    const rotatedPath = filePath.replace('.log', `-${Date.now()}.log`)
-                    fs.renameSync(filePath, rotatedPath)
-                }
-            }
-
-            fs.appendFileSync(filePath, logLine, 'utf8')
+            this.appendEntry(logEntry)
         } catch (err) {
-            console.error('[LogService] 写入日志失败:', err.message)
+            console.error('[LogService] 写入日志失败:', projectLogError(err))
         }
+        return logEntry
     }
 
     /**
@@ -141,35 +251,9 @@ class LogService {
      * @param {Object} context - 上下文信息
      */
     error(message, error = null, context = null) {
-        const data = {
-            ...(context && { context }),
-            ...(error && {
-                error: {
-                    message: error.message || String(error),
-                    stack: error.stack,
-                    code: error.code,
-                    status: error.status,
-                    type: error.type,
-                    // API 错误特有字段
-                    ...(error.response && {
-                        response: {
-                            status: error.response.status,
-                            statusText: error.response.statusText,
-                            data: error.response.data
-                        }
-                    }),
-                    // OpenAI SDK 错误字段
-                    ...(error.error && { apiError: error.error }),
-                    ...(error.headers && { headers: this.sanitizeHeaders(error.headers) })
-                }
-            })
-        }
-
-        this.write('error', message, data)
-
-        // 同时输出到控制台
+        const entry = this.write('error', message, { error, context })
         if (typeof logger !== 'undefined') {
-            logger.error(`[LogService] ${message}`, error?.message || '')
+            logger.error('[LogService]', entry)
         }
     }
 
@@ -179,11 +263,11 @@ class LogService {
      * @param {Object} data - 附加数据
      */
     info(message, _data = null) {
-        // 仅输出到控制台，不写入文件
+        const entry = projectLogEntry('info', message, _data)
         if (typeof logger !== 'undefined') {
-            logger.info(`[ChatAI] ${message}`)
+            logger.info('[ChatAI]', entry)
         } else {
-            console.log(`[ChatAI] ${message}`)
+            console.log('[ChatAI]', entry)
         }
     }
 
@@ -193,9 +277,10 @@ class LogService {
      * @param {Object} data - 附加数据
      */
     debug(message, _data = null) {
-        // 仅输出到控制台，不写入文件
+        const entry = projectLogEntry('debug', message, _data)
         if (typeof logger !== 'undefined') {
-            logger.debug?.(`[ChatAI] ${message}`) || logger.info?.(`[ChatAI] ${message}`)
+            if (logger.debug) logger.debug('[ChatAI]', entry)
+            else logger.info?.('[ChatAI]', entry)
         }
     }
 
@@ -206,22 +291,9 @@ class LogService {
      * @param {Object} context - 上下文信息
      */
     warn(message, error = null, context = null) {
-        const data = {
-            ...(context && { context }),
-            ...(error && {
-                error: {
-                    message: error.message || String(error),
-                    stack: error.stack,
-                    code: error.code
-                }
-            })
-        }
-
-        this.write('warn', message, data)
-
-        // 同时输出到控制台
+        const entry = this.write('warn', message, { error, context })
         if (typeof logger !== 'undefined') {
-            logger.warn(`[LogService] ${message}`, error?.message || '')
+            logger.warn('[LogService]', entry)
         }
     }
 
@@ -238,7 +310,6 @@ class LogService {
             model,
             ...(request && {
                 request: {
-                    baseUrl: request.baseUrl,
                     messagesCount: request.messages?.length,
                     toolsCount: request.tools?.length,
                     stream: request.stream,
@@ -248,16 +319,16 @@ class LogService {
             })
         }
 
-        this.error(`[${adapter}] API请求失败 - ${model}`, error, context)
+        this.error('API_REQUEST_FAILED', error, context)
     }
 
     /**
      * 记录媒体处理错误
      * @param {string} type - 媒体类型 (image, video, audio)
-     * @param {string} url - 媒体URL
+     * @param {string} _url - 媒体URL（不保留）
      * @param {Error} error - 错误对象
      */
-    mediaError(type, url, error) {
+    mediaError(type, _url, error) {
         // 4xx 客户端错误（URL过期等）静默处理，只记录 debug
         const is4xxError = error?.status >= 400 && error?.status < 500
         if (is4xxError) {
@@ -266,36 +337,48 @@ class LogService {
         }
 
         const context = {
-            mediaType: type,
-            url: this.truncateUrl(url),
-            urlLength: url?.length
+            mediaType: type
         }
 
-        this.warn(`[Media] ${type}处理失败`, error, context)
+        this.warn('MEDIA_PROCESSING_FAILED', error, context)
     }
 
     /**
-     * 清理过期日志
+     * 按现有天数语义清理过期日志，总量超限时回收最旧受管文件。
+     * @param {number} reserveBytes - 为即将写入的日志预留字节数
      */
-    cleanOldLogs() {
+    cleanOldLogs(reserveBytes = 0) {
         try {
-            const files = fs.readdirSync(this.logDir)
+            if (!this.initialized) return
+            const files = this.managedFiles().sort(
+                (a, b) => a.stats.mtimeMs - b.stats.mtimeMs || a.name.localeCompare(b.name)
+            )
             const now = Date.now()
             const maxAge = this.maxLogFiles * 24 * 60 * 60 * 1000
-
-            for (const file of files) {
-                if (!file.endsWith('.log')) continue
-
-                const filePath = path.join(this.logDir, file)
-                const stats = fs.statSync(filePath)
-
-                if (now - stats.mtime.getTime() > maxAge) {
+            let totalSize = files.reduce((sum, file) => sum + file.stats.size, 0)
+            for (const { filePath, stats } of files) {
+                if (now - stats.mtimeMs <= maxAge && totalSize + reserveBytes <= this.maxTotalSize) continue
+                try {
+                    this.checkLogDirectory()
+                    const current = fs.lstatSync(filePath)
+                    if (
+                        !current.isFile() ||
+                        current.isSymbolicLink() ||
+                        current.nlink !== 1 ||
+                        current.dev !== stats.dev ||
+                        current.ino !== stats.ino ||
+                        current.mtimeMs !== stats.mtimeMs ||
+                        current.size !== stats.size
+                    )
+                        continue
                     fs.unlinkSync(filePath)
-                    console.log(`[LogService] 清理过期日志: ${file}`)
+                    totalSize -= stats.size
+                } catch (err) {
+                    console.error('[LogService] 清理日志文件失败:', projectLogError(err))
                 }
             }
         } catch (err) {
-            console.error('[LogService] 清理日志失败:', err.message)
+            console.error('[LogService] 清理日志失败:', projectLogError(err))
         }
     }
 
@@ -306,26 +389,36 @@ class LogService {
      */
     getRecentErrors(lines = 100) {
         this.init()
-
+        if (!this.initialized) return []
+        lines = Number.isSafeInteger(lines) && lines > 0 ? Math.min(lines, 1000) : 100
         const filePath = this.getLogFilePath('error')
-        if (!fs.existsSync(filePath)) {
-            return []
-        }
-
         try {
-            const content = fs.readFileSync(filePath, 'utf8')
+            const fd = this.openLogFile(filePath)
+            let content
+            try {
+                content = fs.readFileSync(fd, 'utf8')
+            } finally {
+                fs.closeSync(fd)
+            }
             const logLines = content.trim().split('\n').filter(Boolean)
             const recentLines = logLines.slice(-lines)
 
             return recentLines.map(line => {
                 try {
-                    return JSON.parse(line)
+                    const entry = JSON.parse(line)
+                    const timestamp =
+                        typeof entry?.timestamp === 'string' &&
+                        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(entry.timestamp) &&
+                        Number.isFinite(Date.parse(entry.timestamp))
+                            ? entry.timestamp
+                            : undefined
+                    return projectLogEntry('error', entry?.message, entry?.data, timestamp)
                 } catch {
-                    return { raw: line }
+                    return projectLogEntry('error', 'LOG_ERROR', null)
                 }
             })
         } catch (err) {
-            console.error('[LogService] 读取日志失败:', err.message)
+            if (err.code !== 'ENOENT') console.error('[LogService] 读取日志失败:', projectLogError(err))
             return []
         }
     }
@@ -336,20 +429,10 @@ class LogService {
      */
     getLogFiles() {
         this.init()
-
+        if (!this.initialized) return []
         try {
-            const files = fs.readdirSync(this.logDir)
-            return files
-                .filter(f => f.endsWith('.log'))
-                .map(f => {
-                    const filePath = path.join(this.logDir, f)
-                    const stats = fs.statSync(filePath)
-                    return {
-                        name: f,
-                        size: stats.size,
-                        modified: stats.mtime.toISOString()
-                    }
-                })
+            return this.managedFiles()
+                .map(({ name, stats }) => ({ name, size: stats.size, modified: stats.mtime.toISOString() }))
                 .sort((a, b) => new Date(b.modified) - new Date(a.modified))
         } catch (err) {
             return []
@@ -357,32 +440,21 @@ class LogService {
     }
 
     /**
-     * 截断URL用于日志显示
-     * @param {string} url
-     * @param {number} maxLen
+     * 不保留 URL 的路径、凭据或查询参数。
+     * @param {string} _url
      * @returns {string}
      */
-    truncateUrl(url, maxLen = 100) {
-        if (!url || typeof url !== 'string') return url
-        if (url.length <= maxLen) return url
-        return url.substring(0, maxLen) + '...[truncated]'
+    truncateUrl(_url) {
+        return '[REDACTED]'
     }
 
     /**
      * 清理敏感头信息
-     * @param {Object} headers
+     * @param {Object} _headers
      * @returns {Object}
      */
-    sanitizeHeaders(headers) {
-        if (!headers) return headers
-        const sanitized = { ...headers }
-        const sensitiveKeys = ['authorization', 'x-api-key', 'api-key', 'cookie']
-        for (const key of Object.keys(sanitized)) {
-            if (sensitiveKeys.includes(key.toLowerCase())) {
-                sanitized[key] = '[REDACTED]'
-            }
-        }
-        return sanitized
+    sanitizeHeaders(_headers) {
+        return {}
     }
 
     /**
@@ -395,15 +467,15 @@ class LogService {
     toolCall(toolName, args, result, context = {}) {
         const data = {
             tool: toolName,
-            args: this.sanitizeArgs(args),
-            result: typeof result === 'string' ? result.substring(0, 500) : JSON.stringify(result).substring(0, 500),
+            args,
+            result,
             duration: context.duration || 0,
             success: context.success !== false,
             userId: context.userId,
             groupId: context.groupId
         }
 
-        this.write('tool', `[${toolName}] ${context.success !== false ? '成功' : '失败'}`, data)
+        this.write('tool', 'TOOL_CALL', data)
     }
 
     /**
@@ -424,7 +496,7 @@ class LogService {
             previousChannel: details.previousChannel
         }
 
-        this.write('channel', `[${action}] ${details.channelName || details.channelId || ''}`, data)
+        this.write('channel', 'CHANNEL_EVENT', data)
     }
 
     /**
@@ -444,7 +516,7 @@ class LogService {
             error: details.error
         }
 
-        this.write('dispatch', `[${phase}] ${details.analysis || ''}`, data)
+        this.write('dispatch', 'DISPATCH_EVENT', data)
     }
 
     /**
@@ -465,7 +537,7 @@ class LogService {
             success: details.success !== false
         }
 
-        this.write('conversation', `[${conversationId}]`, data)
+        this.write('conversation', 'CONVERSATION_EVENT', data)
     }
 
     /**
@@ -474,15 +546,7 @@ class LogService {
      * @returns {Object}
      */
     sanitizeArgs(args) {
-        if (!args || typeof args !== 'object') return args
-        const sanitized = { ...args }
-        const sensitiveKeys = ['password', 'token', 'secret', 'key', 'apiKey', 'api_key']
-        for (const key of Object.keys(sanitized)) {
-            if (sensitiveKeys.some(sk => key.toLowerCase().includes(sk.toLowerCase()))) {
-                sanitized[key] = '[REDACTED]'
-            }
-        }
-        return sanitized
+        return describeLogValue(args)
     }
 
     /**
@@ -500,20 +564,16 @@ class LogService {
         }
 
         try {
-            const files = fs.readdirSync(this.logDir)
+            if (!this.initialized) return summary
+            const files = this.managedFiles()
             const today = new Date().toISOString().split('T')[0]
 
-            for (const file of files) {
-                if (!file.endsWith('.log')) continue
-
-                const filePath = path.join(this.logDir, file)
-                const stats = fs.statSync(filePath)
-
+            for (const { name, filePath, stats } of files) {
                 summary.totalFiles++
                 summary.totalSize += stats.size
 
                 // 提取日志类型
-                const typeMatch = file.match(/^([^-]+)-/)
+                const typeMatch = name.match(/^(bym-cache|[^-]+)-/)
                 if (typeMatch) {
                     const type = typeMatch[1]
                     if (!summary.byType[type]) {
@@ -524,9 +584,14 @@ class LogService {
                 }
 
                 // 统计今日错误
-                if (file.includes('error') && file.includes(today)) {
-                    const content = fs.readFileSync(filePath, 'utf8')
-                    summary.recentErrors = content.split('\n').filter(Boolean).length
+                if (name.startsWith('error-' + today)) {
+                    const fd = this.openLogFile(filePath)
+                    try {
+                        const content = fs.readFileSync(fd, 'utf8')
+                        summary.recentErrors += content.split('\n').filter(Boolean).length
+                    } finally {
+                        fs.closeSync(fd)
+                    }
                 }
             }
 
@@ -536,7 +601,7 @@ class LogService {
                 summary.byType[type].sizeFormatted = this.formatSize(summary.byType[type].size)
             }
         } catch (err) {
-            console.error('[LogService] 获取日志摘要失败:', err.message)
+            console.error('[LogService] 获取日志摘要失败:', projectLogError(err))
         }
 
         return summary
@@ -557,11 +622,15 @@ class LogService {
      * 关闭日志服务（刷新缓冲区）
      */
     close() {
+        this.flushBuffer()
+        if (this.retentionTimer) {
+            clearInterval(this.retentionTimer)
+            this.retentionTimer = null
+        }
         if (this.flushTimer) {
             clearInterval(this.flushTimer)
             this.flushTimer = null
         }
-        this.flushBuffer()
     }
 }
 

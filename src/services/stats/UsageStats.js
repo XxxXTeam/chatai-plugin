@@ -552,29 +552,34 @@ class UsageStats {
 
     /**
      * 按 id 取单条完整记录（含 request/response 正文），供「详情点开再取」。
-     * 命中内存缓存最快；否则借筛选索引定位下标单次读取，索引不可用时小批次扫描、命中即停，
-     * 避免把整批近 9MiB 的历史大记录拉进内存。
+     * 先按筛选索引定位，再分批扫描 Redis 保留窗口；仅在 Redis 读取失败时回退到同 id 的内存记录。
      * 返回前统一清洗正文，历史超大记录也不会让单条详情响应再次膨胀。
      * @param {string} id
-     * @returns {Promise<Object|null>}
+     * @returns {Promise<Object|null>} 查找成功但记录不存在时返回 null
+     * @throws {Error} Redis 读取失败且无匹配的内存记录
      */
     async getRecord(id) {
         if (!id) return null
-        const inMemory = this.recentStats.find(record => record.id === id)
-        if (inMemory) return this._slimDetail(inMemory)
+        const readRange = async (start, stop) => {
+            const items = await redisClient.lrange(STATS_LIST_KEY, start, stop)
+            // Redis 包装层在断连时返回空数组，不能视为一次成功的空查询。
+            if (!Array.isArray(items) || (items.length === 0 && redisClient.isConnected === false)) {
+                throw new Error('Redis 调用记录列表不可读')
+            }
+            return items
+        }
         try {
             if (Array.isArray(this._filterIndex)) {
                 const position = this._filterIndex.findIndex(entry => entry && entry.id === id)
                 if (position >= 0) {
-                    const raw = await redisClient.lrange(STATS_LIST_KEY, position, position)
-                    const record = this._parseRaw(Array.isArray(raw) ? raw[0] : null)
+                    const [raw] = await readRange(position, position)
+                    const record = this._parseRaw(raw)
                     if (record && record.id === id) return this._slimDetail(record)
                 }
             }
             for (let start = 0; start < MAX_RECORDS; start += DETAIL_SCAN_BATCH) {
                 const stop = Math.min(start + DETAIL_SCAN_BATCH, MAX_RECORDS) - 1
-                const chunk = await redisClient.lrange(STATS_LIST_KEY, start, stop)
-                const items = Array.isArray(chunk) ? chunk : []
+                const items = await readRange(start, stop)
                 for (const item of items) {
                     const record = this._parseRaw(item)
                     if (record && record.id === id) return this._slimDetail(record)
@@ -583,6 +588,9 @@ class UsageStats {
             }
         } catch (error) {
             logger.debug('[UsageStats] 按 id 读取记录失败:', error.message)
+            const inMemory = this.recentStats.find(record => record.id === id)
+            if (inMemory) return this._slimDetail(inMemory)
+            throw new Error('调用记录存储读取失败', { cause: error })
         }
         return null
     }

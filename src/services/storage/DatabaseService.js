@@ -363,6 +363,51 @@ class DatabaseService {
     }
 
     /**
+     * 原子硬删一个明确范围内可精确认领的个人长期记忆，不触碰其它存储。
+     * @param {Object} target - 已校验的清除范围
+     * @param {string} target.userId - 完整用户标识
+     * @param {"global"|"group"} target.scope - 全局个人或本群个人
+     * @param {string|null} target.groupId - 群范围的完整群标识
+     * @returns {{memories: number, structured_memories: number}} 双表实际删除数
+     */
+    clearPersonalMemories({ userId, scope, groupId }) {
+        if (
+            typeof userId !== 'string' ||
+            !userId.trim() ||
+            userId.trim().toLowerCase() === 'unknown' ||
+            (scope !== 'global' && scope !== 'group') ||
+            (scope === 'global' && groupId !== null) ||
+            (scope === 'group' &&
+                (typeof groupId !== 'string' || !groupId.trim() || groupId.trim().toLowerCase() === 'unknown'))
+        ) {
+            throw new Error('个人记忆清除必须提供完整、明确的身份与范围')
+        }
+        this.ensureInit()
+        const flatUserId = scope === 'group' ? `group:${groupId}:user:${userId}` : userId
+        const flatSql =
+            scope === 'group'
+                ? 'DELETE FROM memories WHERE user_id = ? AND COALESCE(source, ?) NOT IN (?, ?)'
+                : 'DELETE FROM memories WHERE user_id = ?'
+        const structuredSql =
+            scope === 'group'
+                ? 'DELETE FROM structured_memories WHERE user_id = ? AND group_id = ?'
+                : 'DELETE FROM structured_memories WHERE user_id = ? AND group_id IS NULL'
+
+        return this.db.transaction(() => {
+            // 昵称派生总结和用户标识共用键空间，不能仅因昵称等于 uid 就认领。
+            const flat = this.db.prepare(flatSql)
+            const memories =
+                scope === 'group'
+                    ? flat.run(flatUserId, '', 'group_context', 'time_range_summary').changes
+                    : flat.run(flatUserId).changes
+            const structured = this.db.prepare(structuredSql)
+            const structuredCount =
+                scope === 'group' ? structured.run(userId, groupId).changes : structured.run(userId).changes
+            return { memories, structured_memories: structuredCount }
+        })()
+    }
+
+    /**
      * 清空用户所有记忆
      */
     clearMemories(userId) {
@@ -417,16 +462,21 @@ class DatabaseService {
 
     /**
      * 按前缀获取记忆
+     * @param {string} prefix - 用户键前缀
+     * @param {number} [limit=100] - 返回上限
+     * @param {Object} [options] - 查询选项
+     * @param {boolean} [options.exact=false] - 按字面前缀而非 LIKE 通配符匹配
+     * @returns {Object[]} 记忆列表
      */
-    getMemoriesByPrefix(prefix, limit = 100) {
+    getMemoriesByPrefix(prefix, limit = 100, { exact = false } = {}) {
         this.ensureInit()
         const stmt = this.db.prepare(`
             SELECT * FROM memories 
-            WHERE user_id LIKE ? 
+            WHERE ${exact ? 'instr(user_id, ?) = 1' : 'user_id LIKE ?'}
             ORDER BY timestamp DESC 
             LIMIT ?
         `)
-        return stmt.all(`${prefix}%`, limit).map(row => ({
+        return stmt.all(exact ? prefix : `${prefix}%`, limit).map(row => ({
             id: row.id,
             userId: row.user_id,
             content: row.content,
@@ -576,6 +626,66 @@ class DatabaseService {
         const stmt = this.db.prepare(query)
         const rows = stmt.all(conversationId)
         return rows.map(this.mapRowToMessage).filter(Boolean)
+    }
+
+    /** Read the ordered SQLite rows used to validate automatic conversation summaries. */
+    getConversationSummarySnapshot(conversationId) {
+        this.ensureInit()
+        return this.db
+            .prepare(
+                `
+                SELECT id, role, content, timestamp, metadata FROM messages
+                WHERE conversation_id = ?
+                ORDER BY timestamp ASC, id ASC
+            `
+            )
+            .safeIntegers()
+            .all(conversationId)
+    }
+
+    /** Replace only the verified snapshot prefix, or leave the conversation untouched. */
+    commitConversationSummary(conversationId, snapshot, summarizeCount, summaryMessage) {
+        if (!Number.isSafeInteger(summarizeCount) || summarizeCount < 1 || summarizeCount > snapshot.length)
+            return false
+        this.ensureInit()
+        const content = JSON.stringify({ content: summaryMessage.content })
+        const metadata = JSON.stringify(summaryMessage.metadata)
+
+        const commit = this.db.transaction(() => {
+            const current = this.getConversationSummarySnapshot(conversationId)
+            if (
+                current.length !== snapshot.length ||
+                current.some((row, index) => {
+                    const saved = snapshot[index]
+                    return (
+                        row.id !== saved.id ||
+                        row.timestamp !== saved.timestamp ||
+                        row.role !== saved.role ||
+                        row.content !== saved.content ||
+                        row.metadata !== saved.metadata
+                    )
+                })
+            )
+                return false
+
+            // Reuse the last replaced sort key so the summary precedes retained rows, even at the same timestamp.
+            const summaryRow = snapshot[summarizeCount - 1]
+            const replace = this.db.prepare(
+                'UPDATE messages SET role = ?, content = ?, metadata = ? WHERE conversation_id = ? AND id = ?'
+            )
+            if (replace.run(summaryMessage.role, content, metadata, conversationId, summaryRow.id).changes !== 1) {
+                throw new Error('Failed to replace the conversation summary row')
+            }
+
+            const remove = this.db.prepare('DELETE FROM messages WHERE conversation_id = ? AND id = ?')
+            for (let index = 0; index < summarizeCount - 1; index++) {
+                if (remove.run(conversationId, snapshot[index].id).changes !== 1) {
+                    throw new Error('Failed to delete a summarized conversation row')
+                }
+            }
+            return true
+        })
+        return commit.immediate()
     }
 
     /**

@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import vm from 'node:vm'
 import crypto from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { buildGroupAttention } from '../../src/services/llm/GroupAttention.js'
 
 const root = new URL('../../', import.meta.url)
 const quiet = { debug() {}, info() {}, warn() {}, error() {}, mark() {}, level: 'info' }
@@ -68,6 +69,8 @@ export function createBymFixture({
         saves = [],
         reads = [],
         selectedReads = [],
+        locks = [],
+        clears = [],
         finalOptions = [],
         logs = [],
         resolverStates = []
@@ -209,7 +212,7 @@ export function createBymFixture({
             return actualHistoryManager.getHistory(...args)
         },
         saveHistory: (...args) => actualHistoryManager.saveHistory(...args),
-        deleteConversation: failIO
+        deleteConversation: async key => clears.push(['history', key])
     }
     const realClient = Object.create(OpenAIClient.prototype)
     Object.assign(realClient, {
@@ -340,17 +343,23 @@ export function createBymFixture({
     }
     const contextManager = {
         init: async () => {},
-        acquireLock: async () => ({ release: noop }),
-        getConversationId: (u, g) => (g ? `group:${g}` : `user:${u}`),
+        acquireLock: async key => {
+            locks.push(key)
+            return { release: noop }
+        },
+        getConversationId: ContextManager.prototype.getConversationId,
         getContextHistory: async (...args) => {
             selectedReads.push(args)
             return structuredClone(state.history)
         },
-        getIsolationMode: () => ({ groupUserIsolation: false }),
+        getIsolationMode: ContextManager.prototype.getIsolationMode,
         buildLabeledContext: value =>
             ContextManager.prototype.buildLabeledContext.call(ContextManager.prototype, value),
         addUserLabelToContent: (...args) => ContextManager.prototype.addUserLabelToContent(...args),
         recordRequest: () => 1,
+        clearSessionState: key => clears.push(['session', key]),
+        clearQueue: key => clears.push(['queue', key]),
+        clearGroupContextCache: key => clears.push(['groupCache', key]),
         updateContext: async () => {},
         checkAutoEnd: async () => ({ shouldEnd: false })
     }
@@ -378,6 +387,7 @@ export function createBymFixture({
                 return delegateRequest(args)
             },
             buildGroupEnvironmentPrompt,
+            buildGroupAttention,
             AUTO_CLEAN_NOTICE: '',
             imageService: {},
             historyManager,
@@ -385,6 +395,7 @@ export function createBymFixture({
                 init: async () => {},
                 get: id => (id === 'default' ? preset : undefined),
                 isContextCleared: () => false,
+                markContextCleared: key => clears.push(['marker', key]),
                 buildSystemPrompt: () => state.systemPrompt,
                 replaceVariables: value => value
             },
@@ -407,15 +418,20 @@ export function createBymFixture({
             statsService: { recordApiCall: async () => {} },
             global: { chatAiSkillsLoader: { getSkillDocumentInstructions: () => state.skill } },
             __testImport: async name => {
+                if (name === '../../core/cache/RedisClient.js') {
+                    return {
+                        redisClient: {
+                            isConnected: true,
+                            del: async key => clears.push(['redis', key]),
+                            client: { srem: async (set, key) => clears.push([set, key]) }
+                        }
+                    }
+                }
                 assert.equal(name, '../storage/KnowledgeService.js')
                 return { knowledgeService: { init: async () => {}, buildKnowledgePrompt: () => state.knowledge } }
             }
         },
-        source =>
-            source.replace(
-                "await import('../storage/KnowledgeService.js')",
-                "await __testImport('../storage/KnowledgeService.js')"
-            )
+        source => source.replaceAll(/await import\(('[^']+')\)/g, 'await __testImport($1)')
     )
     return {
         root: root.pathname,
@@ -426,6 +442,10 @@ export function createBymFixture({
         saves,
         reads,
         selectedReads,
+        locks,
+        clears,
+        clearHistory: (...args) => chatService.clearHistory(...args),
+        chatService,
         finalOptions,
         logs,
         resolverStates,

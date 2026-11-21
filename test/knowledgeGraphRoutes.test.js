@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import express from 'express'
+import { knowledgeGraphTools } from '../src/mcp/tools/knowledgeGraph.js'
 import graphRoutes from '../src/services/routes/graphRoutes.js'
 import { databaseService } from '../src/services/storage/DatabaseService.js'
 import { knowledgeGraphService } from '../src/services/storage/KnowledgeGraphService.js'
@@ -726,6 +727,222 @@ test('作用域共享存储拒绝自共享、重复配置与非法实体类型�
             }),
         /字符串数组/
     )
+})
+
+/** 在当前临时图谱库执行真实工具处理器；上下文由测试事件提供。 */
+function callGraphTool(name, args, event) {
+    const tool = knowledgeGraphTools.find(entry => entry.name === name)
+    assert.ok(tool, name)
+    return tool.handler(args, { getEvent: () => event, isMaster: true })
+}
+
+test('图谱工具拒绝无有效事件且不会回退到全局', async () => {
+    for (const tool of knowledgeGraphTools) {
+        const result = await callGraphTool(tool.name, { scope_id: 'global' }, null)
+        assert.equal(result.success, false, tool.name)
+        assert.match(result.error, /缺少可识别的会话事件/)
+    }
+    for (const event of [
+        { group_id: 'scope-fixture' },
+        { user_id: 'fixture', isGroup: true },
+        { user_id: 'fixture:ambiguous' }
+    ]) {
+        assert.equal((await callGraphTool('kg_stats', {}, event)).success, false)
+    }
+})
+
+test('QQBot 事件保留字符串 ID，指定作用域只能缩小工具读写范围', async () => {
+    const event = { user_id: '00062', group_id: '00981', bot: { adapter: { id: 'QQBot' } } }
+    const ownScope = 'group:00981:user:00062'
+    const groupScope = 'group:00981'
+    const groupName = 'ScopeFixtureGroup'
+    const personalName = 'ScopeFixturePersonal'
+    const groupEntity = knowledgeGraphService.createEntity({ name: groupName, type: 'concept', scopeId: groupScope })
+    const other = knowledgeGraphService.createEntity({
+        name: 'ScopeFixtureOther',
+        type: 'concept',
+        scopeId: 'group:981:user:62'
+    })
+
+    const saved = await callGraphTool('kg_save_entity', { name: personalName, type: 'concept' }, event)
+    assert.equal(saved.success, true)
+    assert.equal(saved.scope_id, ownScope)
+    const own = saved.entity.entity_id
+
+    const listed = await callGraphTool('kg_list_entities', { scope_id: groupScope }, event)
+    assert.deepEqual(
+        listed.entities.map(entity => entity.entity_id),
+        [groupEntity.entityId]
+    )
+    const searched = await callGraphTool('kg_search_entities', { query: 'ScopeFixture' }, event)
+    assert.deepEqual(new Set(searched.entities.map(entity => entity.entity_id)), new Set([own, groupEntity.entityId]))
+    const context = await callGraphTool('kg_get_knowledge', { scope_id: groupScope }, event)
+    assert.match(context.context, /ScopeFixtureGroup/)
+    assert.doesNotMatch(context.context, /ScopeFixturePersonal|ScopeFixtureOther/)
+    for (const args of [{ user_id: '62' }, { group_id: '981' }, { scope_id: other.scopeId }]) {
+        assert.equal((await callGraphTool('kg_get_knowledge', args, event)).success, false)
+    }
+    for (const scope of [groupScope, 'global', 'user:00062', other.scopeId]) {
+        const args = { name: 'ScopeFixtureDenied', type: 'concept', scope_id: scope }
+        assert.equal((await callGraphTool('kg_save_entity', args, event)).success, false)
+        assert.equal(knowledgeGraphService.findEntity(args.name, scope), null)
+    }
+    assert.equal((await callGraphTool('kg_stats', { scope_id: 'null' }, event)).success, false)
+    assert.equal((await callGraphTool('kg_stats', { scope_id: 'global' }, event)).success, true)
+
+    for (const name of [
+        'kg_update_entity',
+        'kg_delete_entity',
+        'kg_entity_history',
+        'kg_entity_relations',
+        'kg_query_subgraph'
+    ]) {
+        assert.equal((await callGraphTool(name, { entity_id: other.entityId, name: 'Denied' }, event)).success, false)
+    }
+    assert.equal(
+        (await callGraphTool('kg_update_entity', { entity_id: groupEntity.entityId, name: 'Denied' }, event)).success,
+        false
+    )
+    assert.equal(
+        (
+            await callGraphTool(
+                'kg_update_entity',
+                { entity_id: own, name: personalName, properties: { local: true } },
+                event
+            )
+        ).success,
+        true
+    )
+    assert.equal((await callGraphTool('kg_entity_history', { entity_id: own }, event)).count, 1)
+    assert.equal((await callGraphTool('kg_delete_entity', { entity_id: own }, event)).success, true)
+
+    const updated = await request(`/entities/${encodeURIComponent(other.entityId)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ name: 'AdminGraphFixtureEdit' })
+    })
+    assert.equal(updated.status, 200)
+    assert.equal(updated.body.data.name, 'AdminGraphFixtureEdit')
+})
+
+test('私聊与非 QQBot 会话沿既有归一规则限定个人作用域', async () => {
+    const event = { user_id: '00077', bot: { adapter: { id: 'icqq' } } }
+    assert.deepEqual(knowledgeGraphService.getSessionScopes(event.user_id, null, event.bot).scopeIds, [
+        'user:77',
+        'global'
+    ])
+    const saved = await callGraphTool('kg_save_entity', { name: 'ScopePrivateFixture', type: 'concept' }, event)
+    assert.equal(saved.success, true)
+    assert.equal(saved.scope_id, 'user:77')
+    for (const scope of ['group:private-fixture', 'global', 'null', null, '']) {
+        assert.equal(
+            (
+                await callGraphTool(
+                    'kg_save_entity',
+                    { name: 'ScopePrivateDenied', type: 'concept', scope_id: scope },
+                    event
+                )
+            ).success,
+            false
+        )
+    }
+    assert.equal(
+        (await callGraphTool('kg_search_entities', { query: 'ScopePrivate', scope_id: null }, event)).success,
+        false
+    )
+    assert.equal((await callGraphTool('kg_delete_entity', { entity_id: saved.entity.entity_id }, event)).success, true)
+})
+
+test('关系读写和图谱上下文只接受作用域一致的现存端点', async () => {
+    const event = { user_id: 'graph-rel-user', group_id: 'graph-rel-group' }
+    const scopeId = 'group:graph-rel-group:user:graph-rel-user'
+    const from = knowledgeGraphService.createEntity({ name: 'ScopeRelationRoot', type: 'concept', scopeId })
+    const to = knowledgeGraphService.createEntity({ name: 'ScopeRelationNeighbor', type: 'concept', scopeId })
+    const group = knowledgeGraphService.createEntity({
+        name: 'ScopeRelationGroup',
+        type: 'concept',
+        scopeId: 'group:graph-rel-group'
+    })
+    const saved = await callGraphTool(
+        'kg_save_relation',
+        { from_entity: from.name, to_entity: to.entityId, relation_type: 'LocalEdge' },
+        event
+    )
+    assert.equal(saved.success, true)
+    const disallowed = await callGraphTool(
+        'kg_save_relation',
+        { from_entity: from.entityId, to_entity: group.entityId, relation_type: 'CrossScopeEdge' },
+        event
+    )
+    assert.equal(disallowed.success, false)
+
+    /** 合成历史库遗留记录，用于验证读取、遍历及级联删除均拒绝不一致的端点。 */
+    const now = Date.now()
+    const legacyId = 'rel:legacy-scope-fixture'
+    databaseService.db
+        .prepare(
+            `
+        INSERT INTO kg_relationships
+        (relationship_id, from_entity_id, to_entity_id, relation_type, scope_id, created_at, updated_at, version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+    `
+        )
+        .run(legacyId, from.entityId, group.entityId, 'LegacyInvalidScopeEdge', scopeId, now, now)
+
+    const rels = await callGraphTool('kg_entity_relations', { entity_id: from.entityId }, event)
+    assert.deepEqual(
+        rels.relationships.map(rel => rel.relationship_id),
+        [saved.relationship.relationship_id]
+    )
+    const subgraph = await callGraphTool('kg_query_subgraph', { entity_id: from.entityId, depth: 2 }, event)
+    assert.deepEqual(
+        subgraph.subgraph.entities.map(entity => entity.entityId),
+        [from.entityId, to.entityId]
+    )
+    assert.equal(subgraph.subgraph.relationships.length, 1)
+    assert.equal((await callGraphTool('kg_stats', {}, event)).stats.relationshipCount, 1)
+    const context = knowledgeGraphService.getKnowledgeContext(event.user_id, event.group_id)
+    assert.match(context, /ScopeRelationGroup/)
+    assert.match(context, /LocalEdge/)
+    assert.doesNotMatch(context, /LegacyInvalidScopeEdge/)
+
+    assert.equal((await callGraphTool('kg_delete_relation', { relationship_id: legacyId }, event)).success, false)
+    assert.equal((await callGraphTool('kg_delete_entity', { entity_id: from.entityId }, event)).success, false)
+    assert.ok(knowledgeGraphService.getEntity(from.entityId))
+    assert.ok(knowledgeGraphService.getRelationship(legacyId))
+    assert.equal(knowledgeGraphService.deleteRelationship(legacyId), true)
+    assert.equal(
+        (await callGraphTool('kg_delete_relation', { relationship_id: saved.relationship.relationship_id }, event))
+            .success,
+        true
+    )
+})
+
+test('自动图谱上下文不把无已定义共享模式的实体类型条件视为许可', () => {
+    const userId = 'graph-share-reader'
+    const sourceScopeId = 'group:graph-share-source'
+    const targetScopeId = `user:${userId}`
+    knowledgeGraphService.createEntity({ name: 'ScopeShareLocal', type: 'concept', scopeId: targetScopeId })
+    const person = knowledgeGraphService.createEntity({
+        name: 'ScopeSharePerson',
+        type: 'person',
+        scopeId: sourceScopeId
+    })
+    const thing = knowledgeGraphService.createEntity({ name: 'ScopeShareThing', type: 'thing', scopeId: sourceScopeId })
+    knowledgeGraphService.createRelationship({
+        fromEntityId: person.entityId,
+        toEntityId: thing.entityId,
+        relationType: 'ScopeShareEdge',
+        scopeId: sourceScopeId
+    })
+    knowledgeGraphService.createScopeSharing({
+        sourceScopeId,
+        targetScopeId,
+        shareType: 'unresolved-contract',
+        entityTypes: ['person']
+    })
+    const context = knowledgeGraphService.getKnowledgeContext(userId)
+    assert.match(context, /ScopeShareLocal/)
+    assert.doesNotMatch(context, /ScopeSharePerson|ScopeShareThing|ScopeShareEdge/)
 })
 
 test('可视化端点只返回有界高连接度节点并携带完整计数', async () => {

@@ -47,9 +47,7 @@ export const DEFAULT_CONFIG = {
             timeout: 1800000,
             maxParallel: 5,
             retryOnError: false,
-            maxRetries: 2,
-            cacheResults: true,
-            cacheTTL: 60000
+            maxRetries: 2
         },
         dispatch: {
             // 与 data/skills.yaml 一致：默认关闭，由管理面板显式启用

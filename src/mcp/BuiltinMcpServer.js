@@ -27,6 +27,7 @@ import {
     assertSafeUrl
 } from './tools/helpers.js'
 import { getSafePath } from './tools/file.js'
+import { isContextBoundMemoryTool } from './tools/memoryScope.js'
 
 // 懒加载统计服务
 let _statsService = null
@@ -1245,7 +1246,15 @@ export class BuiltinMcpServer {
      */
     async callTool(name, args, requestContext = null, callOptions = {}) {
         // 创建请求级上下文包装器，优先使用传入的上下文
-        const ctx = this.createRequestContext(requestContext)
+        const context =
+            isContextBoundMemoryTool(name) && !requestContext?.event
+                ? {
+                      ...requestContext,
+                      event: requestContext?.getEvent?.() ?? null,
+                      isMaster: requestContext?.isMaster ?? false
+                  }
+                : requestContext
+        const ctx = this.createRequestContext(context)
 
         const startTime = Date.now()
         const event = ctx.getEvent?.()

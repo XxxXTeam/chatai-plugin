@@ -133,21 +133,17 @@ export class Chat extends plugin {
         const rawMsg = e.msg || ''
         const systemCmdPatterns = [
             /^#(结束对话|清除记忆|我的记忆|删除记忆|群聊总结|总结群聊|群消息总结|画像总结)/,
+            /^#(结束会话|新对话|新会话|清理记忆|对话状态|会话状态|clear|今日群聊|现代总结)$/,
+            /^#(查看记忆|记忆列表|群记忆|群聊记忆|总结记忆|记忆总结|整理记忆)$/,
+            /^#(今日词云|词云|群词云|群管理面板|群管理入口|群设置面板)$/,
+            /^#工具模式(?:\s+(ask|询问|auto|自动|confirm_all|全确认|yolo|直接执行))?$/,
+            /^#(个人画像|用户画像|分析我)(?:\s+.*)?$/,
+            /^#画像/,
             /^#chatdebug/i,
             /^#ai/i
         ]
         for (const pattern of systemCmdPatterns) {
             if (pattern.test(rawMsg)) return false
-        }
-
-        // 检查#命令（排除触发前缀）
-        const allowHashCmds = triggerCfg.allowHashCommands === true
-        if (!allowHashCmds && /^#\S/.test(rawMsg)) {
-            const cleanedForCheck = this.cleanAtBot(rawMsg)
-            // 如果是触发前缀消息（如 #chat），不拦截
-            const prefixes = triggerCfg.prefixes || []
-            const isTriggerPrefix = prefixes.some(p => p && cleanedForCheck.startsWith(p))
-            if (!isTriggerPrefix && /^#\S/.test(cleanedForCheck.trim())) return false
         }
 
         // 检查访问权限
@@ -182,6 +178,20 @@ export class Chat extends plugin {
             if (Array.isArray(groupConfig.prefixPersonas) && groupConfig.prefixPersonas.length > 0) {
                 const globalPrefixPersonas = triggerCfg.prefixPersonas || []
                 triggerCfg.prefixPersonas = [...groupConfig.prefixPersonas, ...globalPrefixPersonas]
+            }
+        }
+
+        // 按当前会话的有效前缀过滤 # 命令，避免非前缀触发接管未注册命令。
+        if (triggerCfg.allowHashCommands !== true && /^#\S/.test(rawMsg)) {
+            const cleanedForCheck = this.cleanAtBot(rawMsg)
+            if (/^#\S/.test(cleanedForCheck)) {
+                const prefixEnabled = !e.isGroup || (triggerCfg.group?.enabled && triggerCfg.group.prefix)
+                if (
+                    !prefixEnabled ||
+                    !this.checkPrefix(cleanedForCheck, triggerCfg.prefixes, triggerCfg.prefixPersonas).matched
+                ) {
+                    return false
+                }
             }
         }
 
@@ -473,9 +483,9 @@ export class Chat extends plugin {
         // 前缀人格
         if (Array.isArray(prefixPersonas) && prefixPersonas.length > 0) {
             for (const persona of prefixPersonas) {
-                if (!persona?.prefix) continue
+                if (typeof persona?.prefix !== 'string') continue
                 const prefix = persona.prefix.trim()
-                if (msg.startsWith(prefix)) {
+                if (prefix && msg.startsWith(prefix)) {
                     return {
                         matched: true,
                         prefix,
@@ -618,14 +628,8 @@ export class Chat extends plugin {
             }
         }
 
-        const userId = e.user_id?.toString()
-        const groupId = e.group_id?.toString() || null
-        const conversationId = groupId ? `group:${groupId}` : contextManager.getConversationId(userId, null)
+        const { userId, groupId } = chatService.resolveConversation({ event: e })
         const requestStartedAt = Date.now()
-        const isRequestObsolete = () => {
-            const state = presetManager.clearedContexts?.get(conversationId)
-            return !!state && state.clearedAt >= requestStartedAt
-        }
 
         // 构建请求
         const chatOptions = {
@@ -650,7 +654,8 @@ export class Chat extends plugin {
             }
 
             const result = await chatService.sendMessage(chatOptions)
-            if (isRequestObsolete()) {
+            const cleared = presetManager.clearedContexts?.get(result.conversationId)
+            if (cleared && cleared.clearedAt >= requestStartedAt) {
                 return true
             }
 
@@ -764,11 +769,10 @@ export class Chat extends plugin {
                                                 mergeThreshold: 24
                                             })
                                             if (paragraphs.length > 0) {
-                                                await this.sendForwardMsg(
+                                                return await this.sendForwardMsg(
                                                     longTextCfg.forwardTitle || 'AI 回复',
                                                     paragraphs
                                                 )
-                                                return true
                                             }
                                         } catch {
                                             /* 转发失败回退逐条 */

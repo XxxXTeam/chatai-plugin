@@ -13,6 +13,7 @@ import { getFromChaiteConverter, getFromChaiteToolConverter, getIntoChaiteConver
 import './converter.js'
 import { proxyService } from '../../../services/proxy/ProxyService.js'
 import { logService } from '../../../services/stats/LogService.js'
+import { projectLogError } from '../../../services/stats/LogMetadata.js'
 import { requestTemplateService } from '../../../services/proxy/RequestTemplateService.js'
 import { traceBymResponsesPayload } from '../../../services/llm/BymPromptCacheTrace.js'
 import { statsService } from '../../../services/stats/StatsService.js'
@@ -1738,7 +1739,8 @@ export class OpenAIClient extends AbstractClient {
                         chatCompletion = response
                     } catch (wsError) {
                         logger.warn(
-                            `[OpenAI适配器] Responses WebSocket 调用失败，回退到 HTTP Responses API: ${wsError.message}`
+                            '[OpenAI适配器] Responses WebSocket 调用失败，回退到 HTTP Responses API:',
+                            projectLogError(wsError)
                         )
                     }
                 }
@@ -1892,15 +1894,7 @@ export class OpenAIClient extends AbstractClient {
                 }
             }
         } catch (error) {
-            // Log detailed error information from the API
-            logger.error('[OpenAI适配器] API错误详情:', {
-                status: error.status,
-                code: error.code,
-                type: error.type,
-                message: error.message,
-                error: error.error,
-                headers: error.headers
-            })
+            logger.error('[OpenAI适配器] API错误详情:', projectLogError(error))
 
             // 保存错误日志到文件
             logService.apiError('OpenAI', model, error, {
@@ -1920,13 +1914,13 @@ export class OpenAIClient extends AbstractClient {
         if (chatCompletion?.error) {
             const errMsg =
                 chatCompletion.error.message || chatCompletion.error.type || JSON.stringify(chatCompletion.error)
-            logger.error('[OpenAI适配器] API返回错误:', errMsg)
+            logger.error('[OpenAI适配器] API返回错误:', projectLogError(chatCompletion.error))
             throw new Error(errMsg)
         }
 
         // Defensive check
         if (!chatCompletion || !chatCompletion.choices || !Array.isArray(chatCompletion.choices)) {
-            logger.error('[OpenAI适配器] 响应格式错误，完整响应:', JSON.stringify(chatCompletion))
+            logger.error('[OpenAI适配器] 响应格式错误:', { category: 'invalid_response' })
 
             // 分析可能的原因并提供更有用的错误信息
             const usage = chatCompletion?.usage
@@ -2197,7 +2191,7 @@ export class OpenAIClient extends AbstractClient {
                 stream = await client.chat.completions.create(requestPayload)
             }
         } catch (error) {
-            logger.error('[OpenAI适配器] Streaming API错误:', error.message)
+            logger.error('[OpenAI适配器] Streaming API错误:', projectLogError(error))
             throw error
         }
 
@@ -2552,7 +2546,7 @@ export class OpenAIClient extends AbstractClient {
             const modelsList = await client.models.list()
             return modelsList.data.map(m => m.id).sort()
         } catch (error) {
-            logger.error('[OpenAI适配器] 获取模型列表失败:', error.message)
+            logger.error('[OpenAI适配器] 获取模型列表失败:', projectLogError(error))
             throw error
         }
     }
@@ -2584,7 +2578,7 @@ export class OpenAIClient extends AbstractClient {
                 owned_by: model.owned_by
             }
         } catch (error) {
-            logger.error('[OpenAI适配器] 获取模型信息失败:', error.message)
+            logger.error('[OpenAI适配器] 获取模型信息失败:', projectLogError(error))
             throw error
         }
     }

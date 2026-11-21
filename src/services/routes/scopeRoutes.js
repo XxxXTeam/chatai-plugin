@@ -336,7 +336,7 @@ router.get('/group/:groupId/bym-config', async (req, res) => {
     try {
         const sm = await ensureScopeManager()
         const { userId } = req.query
-        const config = await sm.getGroupBymConfig(req.params.groupId, userId)
+        const config = await sm.getEffectiveBymConfig(req.params.groupId, userId)
         res.json(ChaiteResponse.ok(config))
     } catch (error) {
         res.status(500).json(ChaiteResponse.fail(null, error.message))

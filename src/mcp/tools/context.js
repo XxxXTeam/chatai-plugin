@@ -6,6 +6,7 @@
 import { chatLogger as logger } from '../../core/utils/logger.js'
 import { StandardBotApi } from '../../core/platform/index.js'
 import { ForwardMessageParser } from '../../utils/messageParser.js'
+import { resolveMemoryScope } from './memoryScope.js'
 
 /** 引用链最大递归深度上限，防止 max_depth 传入超大值导致大量协议端调用 */
 const MAX_REPLY_CHAIN_DEPTH = 10
@@ -442,22 +443,19 @@ export const contextTools = [
         inputSchema: {
             type: 'object',
             properties: {
-                group_id: { type: 'string', description: '群号，不填则使用当前群' }
+                group_id: { type: 'string', description: '可选约束，必须与当前会话群一致' }
             }
         },
         handler: async (args, ctx) => {
             try {
-                const { memoryManager } = await import('../../services/storage/MemoryManager.js')
-                await memoryManager.init()
-
-                const e = ctx.getEvent()
-                const groupId = args.group_id || e?.group_id?.toString()
-
+                const { groupId, error } = resolveMemoryScope(ctx, args)
+                if (error) return { success: false, error }
                 if (!groupId) {
-                    return { success: false, error: '需要群号参数或在群聊中使用' }
+                    return { success: false, error: '仅限当前群聊' }
                 }
 
-                const context = await memoryManager.getGroupContext(groupId)
+                const { memoryManager } = await import('../../services/storage/MemoryManager.js')
+                const context = await memoryManager.getGroupContext(groupId, { exactUserPrefix: true })
 
                 return {
                     success: true,

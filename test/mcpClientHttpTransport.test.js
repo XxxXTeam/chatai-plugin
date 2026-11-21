@@ -548,6 +548,91 @@ test('HTTP 客户端回退 2025-11-25，会话通知无 id 且断开时 DELETE',
     await mock.close()
 })
 
+for (const protocolVersion of [SESSION_PROTOCOL_VERSION, '2025-06-18']) {
+    test(`无会话 ID 的 ${protocolVersion} HTTP 使用协商版本且不重试业务 404`, async () => {
+        const pinned = protocolVersion !== SESSION_PROTOCOL_VERSION
+        const methods = []
+        const toolResult = { content: [{ type: 'text', text: 'ok' }] }
+        const mock = await listen(async (request, response) => {
+            if (request.method !== 'POST') {
+                methods.push(request.method)
+                response.writeHead(405).end()
+                return
+            }
+
+            const body = await readJsonBody(request)
+            methods.push(body.method)
+            assert.equal(request.headers['mcp-session-id'], undefined)
+            assert.equal(request.headers['x-test-header'], 'forwarded')
+            if (body.method === 'server/discover') {
+                response.writeHead(400).end('legacy server')
+                return
+            }
+            if (body.method === 'initialize') {
+                assert.equal(request.headers['mcp-protocol-version'], undefined)
+                assert.equal(body.params.protocolVersion, SESSION_PROTOCOL_VERSION)
+                response.writeHead(200, { 'Content-Type': 'application/json' }).end(
+                    JSON.stringify({
+                        jsonrpc: '2.0',
+                        id: body.id,
+                        result: {
+                            protocolVersion,
+                            capabilities: { tools: {} },
+                            serverInfo: { name: 'mock-stateless', version: '1.0.0' }
+                        }
+                    })
+                )
+                return
+            }
+
+            assert.equal(request.headers['mcp-protocol-version'], protocolVersion)
+            if (body.method === 'notifications/initialized') {
+                assert.equal(Object.hasOwn(body, 'id'), false)
+                response.writeHead(202).end()
+                return
+            }
+            assert.equal(body.method, 'tools/call')
+            const notFound = body.params.name === 'missing-tool'
+            const payload = notFound
+                ? { error: { code: -32000, message: 'business not found' } }
+                : { result: toolResult }
+            response
+                .writeHead(notFound ? 404 : 200, { 'Content-Type': 'application/json' })
+                .end(JSON.stringify({ jsonrpc: '2.0', id: body.id, ...payload }))
+        })
+
+        const client = new McpClient({
+            type: 'streamable-http',
+            url: mock.url,
+            protocolVersion: pinned ? SESSION_PROTOCOL_VERSION : undefined,
+            headers: {
+                'X-Test-Header': 'forwarded',
+                ...(pinned
+                    ? { 'mcp-session-id': 'stale-config-id', 'mcp-protocol-version': SESSION_PROTOCOL_VERSION }
+                    : {})
+            },
+            autoReconnect: false,
+            timeouts: { connect: 2000, request: 2000 }
+        })
+        try {
+            await client.connect()
+            assert.equal(client.httpEra, 'session')
+            assert.deepEqual(await client.callTool('mock-tool', {}), toolResult)
+            await assert.rejects(client.callTool('missing-tool', {}), { status: 404, message: 'business not found' })
+        } finally {
+            await client.disconnect()
+            await mock.close()
+        }
+        assert.deepEqual(methods, [
+            ...(pinned ? [] : ['server/discover']),
+            'initialize',
+            'notifications/initialized',
+            'tools/call',
+            'tools/call'
+        ])
+    })
+}
+
 test('2025 会话收到 404 后重新初始化并只重试原请求一次', async () => {
     let initializeCount = 0
     let listCount = 0
@@ -560,6 +645,7 @@ test('2025 会话收到 404 后重新初始化并只重试原请求一次', asyn
         }
         const body = await readJsonBody(request)
         if (body.method === 'initialize') {
+            assert.equal(request.headers['mcp-session-id'], undefined)
             initializeCount += 1
             currentSessionId = `session-${initializeCount}`
             response.setHeader('Mcp-Session-Id', currentSessionId)
@@ -584,7 +670,7 @@ test('2025 会话收到 404 后重新初始化并只重试原请求一次', asyn
             return
         }
         listCount += 1
-        if (listCount === 1) {
+        if ([1, 3, 4].includes(listCount)) {
             response.statusCode = 404
             response.setHeader('Content-Type', 'application/json')
             response.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32000, message: 'expired' } }))
@@ -601,12 +687,19 @@ test('2025 会话收到 404 后重新初始化并只重试原请求一次', asyn
         autoReconnect: false,
         timeouts: { connect: 2000, request: 2000, terminate: 500 }
     })
-    await client.connect()
-    assert.deepEqual(await client.listTools(), [])
-    assert.equal(initializeCount, 2)
-    assert.equal(listCount, 2)
-    await client.disconnect()
-    await mock.close()
+    try {
+        await client.connect()
+        assert.deepEqual(await client.listTools(), [])
+        assert.equal(initializeCount, 2)
+        assert.equal(listCount, 2)
+
+        await assert.rejects(client.request('tools/list', {}), { status: 404, message: 'expired' })
+        assert.equal(initializeCount, 3)
+        assert.equal(listCount, 4)
+    } finally {
+        await client.disconnect()
+        await mock.close()
+    }
 })
 
 test('MCP 服务路由的会话清理 timer 不阻止 Node 自然退出', async () => {

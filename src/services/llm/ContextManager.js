@@ -329,6 +329,7 @@ export class ContextManager {
 
             const success = await this.summarizeConversation(conv.id, {
                 windowMessages,
+                retainMessagesAfterSummary: cfg.retainMessagesAfterSummary,
                 maxTokens: cfg.maxTokens ?? 400,
                 model: cfg.model || null
             })
@@ -355,13 +356,23 @@ export class ContextManager {
      */
     async summarizeConversation(conversationId, options = {}) {
         try {
-            const history = await historyManager.getHistory(undefined, conversationId)
-            if (!history || history.length === 0) return false
-
+            const retainCount =
+                options.retainMessagesAfterSummary ??
+                config.get('context.autoSummarize.retainMessagesAfterSummary') ??
+                5
             const windowMessages = options.windowMessages ?? 80
-            const slice = history.slice(-windowMessages)
+            if (!Number.isSafeInteger(retainCount) || retainCount < 0) return false
+            if (!Number.isSafeInteger(windowMessages) || windowMessages < 0) return false
 
-            const dialogText = slice
+            const snapshot = databaseService.getConversationSummarySnapshot(conversationId)
+            const summarizeCount = snapshot.length - retainCount
+            if (summarizeCount <= 0) return false
+
+            const windowStart = windowMessages ? Math.max(0, summarizeCount - windowMessages) : 0
+            const dialogText = snapshot
+                .slice(windowStart, summarizeCount)
+                .map(row => databaseService.mapRowToMessage(row))
+                .filter(Boolean)
                 .map(msg => {
                     const roleLabel = msg.role === 'assistant' ? '助手' : msg.role === 'system' ? '系统' : '用户'
                     const text = Array.isArray(msg.content)
@@ -419,28 +430,15 @@ export class ContextManager {
             const summaryText = result?.contents?.[0]?.text?.trim()
             if (!summaryText) return false
 
-            // 先写入总结、确认落库后再裁剪旧消息
-            // 反过来（先删后写）一旦写入失败，整段历史将永久不可恢复
             const summaryMessage = {
                 role: 'assistant',
                 content: [{ type: 'text', text: `【对话已总结】\n${summaryText}` }],
-                timestamp: Date.now(),
                 metadata: { summarized: true }
             }
-            await historyManager.saveHistory(summaryMessage, conversationId)
-
-            // saveMessage 内含去重逻辑可能静默跳过写入，必须回读确认后才允许删除旧消息
-            const afterSave = await historyManager.getHistory(undefined, conversationId)
-            const summarySaved = afterSave?.some(
-                msg => msg.metadata?.summarized === true && msg.timestamp === summaryMessage.timestamp
-            )
-            if (!summarySaved) {
-                logger.error(`[ContextManager] 总结未确认落库，已跳过历史裁剪以保护数据: ${conversationId}`)
+            if (!databaseService.commitConversationSummary(conversationId, snapshot, summarizeCount, summaryMessage)) {
+                logger.debug(`[ContextManager] 总结期间历史已变化，跳过本轮写回: ${conversationId}`)
                 return false
             }
-
-            // 只保留最新一条，即刚写入的总结
-            await historyManager.trimHistory(conversationId, 1)
 
             logger.debug(`[ContextManager] 会话已总结并重置: ${conversationId}`)
             return true

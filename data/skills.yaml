@@ -310,10 +310,6 @@ skills:
     retryOnError: false
     # 重试次数
     maxRetries: 2
-    # 是否缓存结果
-    cacheResults: true
-    # 缓存有效期（毫秒）
-    cacheTTL: 60000
 
   # 调度配置 - 启用后会用轻量模型先判断需要哪些工具组，减少 token 消耗
   dispatch:

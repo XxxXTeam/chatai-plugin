@@ -11,10 +11,14 @@ function routeHandler(router, path) {
     return layer.route.stack[0].handle
 }
 
-async function invoke(handler, query) {
+async function invokeHandler(handler, request) {
     let body
+    const headers = new Map()
     const response = {
         statusCode: 200,
+        setHeader(name, value) {
+            headers.set(name.toLowerCase(), value)
+        },
         status(code) {
             this.statusCode = code
             return this
@@ -24,10 +28,40 @@ async function invoke(handler, query) {
             return this
         }
     }
-    await handler({ query }, response)
-    assert.equal(response.statusCode, 200)
+    await handler(request, response)
+    return { statusCode: response.statusCode, headers, body }
+}
+
+async function invoke(handler, query) {
+    const { statusCode, body } = await invokeHandler(handler, { query })
+    assert.equal(statusCode, 200)
     return body
 }
+
+test('statsRoutes 和 systemRoutes 的调用详情保持 200、404、500 契约且不缓存', async t => {
+    const record = { id: 'record-1', request: { model: 'model-a' }, response: { text: 'reply' } }
+    t.mock.method(usageStats, 'getRecord', async id => {
+        if (id === record.id) return record
+        if (id === 'missing') return null
+        throw new Error('调用记录存储读取失败')
+    })
+
+    for (const handler of [
+        routeHandler(statsRouter, '/usage/record/:id'),
+        routeHandler(systemRouter, '/stats/usage/record/:id')
+    ]) {
+        for (const [id, status, expectedBody] of [
+            [record.id, 200, { code: 0, data: record, message: 'ok' }],
+            ['missing', 404, { code: -1, data: null, message: '记录不存在' }],
+            ['unavailable', 500, { code: -1, data: null, message: '调用记录存储读取失败' }]
+        ]) {
+            const { statusCode, headers, body } = await invokeHandler(handler, { params: { id } })
+            assert.equal(statusCode, status)
+            assert.equal(headers.get('cache-control'), 'no-store')
+            assert.deepEqual({ ...body }, expectedBody)
+        }
+    }
+})
 
 test('statsRoutes and systemRoutes ignore empty or invalid time query values', async () => {
     const originalGetRecentPaged = usageStats.getRecentPaged

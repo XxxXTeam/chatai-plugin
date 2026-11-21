@@ -145,6 +145,8 @@ import {
     ChaiteResponse
 } from './routes/index.js'
 import { errorHandler } from './middleware/ApiResponse.js'
+import { createMcpClientOAuthRoutes } from './routes/mcpClientOAuthRoutes.js'
+import { mcpManager } from '../mcp/McpManager.js'
 import { createApiEtagCacheMiddleware, createJwtIdentityResolver } from './middleware/apiEtagCache.js'
 import { nlSchedulerService } from './scheduler/NLSchedulerService.js'
 import { groupSummaryPushService } from './group/GroupSummaryPushService.js'
@@ -442,6 +444,13 @@ class WebServer {
     }
 
     setupMiddleware() {
+        this.app.use(
+            `${this.mountPath.replace(/\/$/, '')}/api/mcp/oauth`,
+            createMcpClientOAuthRoutes({
+                manager: mcpManager,
+                auth: this.authMiddleware.bind(this)
+            })
+        )
         const jsonParser = express.json({ limit: '50mb' })
         const urlencodedParser = express.urlencoded({ extended: true })
         this.app.use((req, res, next) => {
@@ -526,12 +535,12 @@ class WebServer {
             req.user = decoded
             const fingerprint = req.headers['x-client-fingerprint']
             if (!fingerprintValidator.validate(token, fingerprint)) {
-                chatLogger.warn(`[Auth] 客户端指纹不匹配或缺失 - ${req.method} ${req.originalUrl}`)
+                chatLogger.warn(`[Auth] 客户端指纹不匹配或缺失 - ${req.method}`)
                 return res.status(401).json(ChaiteResponse.fail(null, 'Invalid client fingerprint'))
             }
             next()
         } catch (error) {
-            chatLogger.warn(`[Auth] JWT验证失败: ${error.name} - ${error.message} - ${req.method} ${req.originalUrl}`)
+            chatLogger.warn(`[Auth] JWT验证失败: ${error.name} - ${req.method}`)
             if (error.name === 'TokenExpiredError') {
                 return res.status(401).json(ChaiteResponse.fail(null, 'Token expired'))
             }
@@ -697,6 +706,7 @@ class WebServer {
             }
         )
         this.router.post('/api/auth/token/permanent', auth, (req, res) => {
+            res.setHeader('Cache-Control', 'no-store')
             try {
                 const forceNew = req.body?.forceNew === true
                 const hadToken = !!config.get('web.permanentAuthToken')
@@ -765,7 +775,7 @@ class WebServer {
         this.router.use('/api/presets', createPresetsConfigRoutes(auth))
         this.router.use('/api', auth, systemRoutes)
         this.router.use(['/api', '/mcp'], (req, res) => {
-            res.status(404).json(ChaiteResponse.fail(null, `接口不存在: ${req.method} ${req.originalUrl}`))
+            res.status(404).json(ChaiteResponse.fail(null, `接口不存在: ${req.method}`))
         })
         this.router.use((req, res) => {
             const webDir = path.join(__dirname, '../../resources/web')

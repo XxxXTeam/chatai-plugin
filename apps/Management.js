@@ -8,7 +8,6 @@ import { ensureScopeManager } from '../src/services/scope/ScopeManager.js'
 import { databaseService } from '../src/services/storage/DatabaseService.js'
 import { isMaster } from '../src/utils/platformAdapter.js'
 import { chatService } from '../src/services/llm/ChatService.js'
-import { contextManager } from '../src/services/llm/ContextManager.js'
 import { renderService } from '../src/services/media/RenderService.js'
 import { segment } from '../src/utils/messageParser.js'
 import { chatLogger } from '../src/core/utils/logger.js'
@@ -523,13 +522,11 @@ export class AIManagement extends plugin {
      */
     async endConversation() {
         try {
-            const userId = String(this.e.user_id ?? '')
-            const groupId = this.e.group_id || null
+            const { userId, groupId, conversationId } = chatService.resolveConversation({ event: this.e })
             let validMessages = []
             // 清理前读取独立快照；后台记忆任务不能再从已清除/新建的会话读取历史。
             databaseService.init()
             try {
-                const conversationId = contextManager.getConversationId(userId, groupId)
                 validMessages = databaseService
                     .getMessagesForUser(conversationId, userId, 1000)
                     .filter(msg => msg.role === 'user' || msg.role === 'assistant')
@@ -537,7 +534,7 @@ export class AIManagement extends plugin {
                 logger.warn('[Management] 读取结束对话记忆快照失败（不影响清历史）:', snapshotErr.message)
             }
 
-            await chatService.clearHistory(this.e.user_id?.toString(), groupId)
+            await chatService.clearHistory(userId, groupId)
 
             // 只有上下文真正清除后才启动结算；模型耗时/失败不阻塞命令确认。
             if (validMessages.length >= 3 && validMessages.some(msg => msg.role === 'user')) {

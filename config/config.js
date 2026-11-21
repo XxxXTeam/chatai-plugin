@@ -1,5 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { deserialize, serialize } from 'node:v8'
 import yaml from 'yaml'
 
 /**
@@ -71,9 +73,19 @@ export function migrateTriggerAccessLists(loadedConfig) {
 }
 
 /**
+ * 深克隆配置值，保留 YAML 的 Buffer、非有限数值、类型与别名关系。
+ * @template T
+ * @param {T} value
+ * @returns {T}
+ */
+export function cloneConfigValue(value) {
+    return deserialize(serialize(value))
+}
+
+/**
  * Configuration manager for the plugin
  */
-class Config {
+export class Config {
     constructor() {
         this.config = {}
         this.configPath = ''
@@ -96,13 +108,14 @@ class Config {
         // Load or create default config
         if (fs.existsSync(this.configPath)) {
             const content = fs.readFileSync(this.configPath, 'utf-8')
-            const loadedConfig = yaml.parse(content) || {}
+            const loadedConfig = yaml.parse(content) ?? {}
+            if (typeof loadedConfig !== 'object' || Array.isArray(loadedConfig)) {
+                throw new TypeError('配置文件根节点必须是对象')
+            }
             migrateTriggerAccessLists(loadedConfig)
-            this.config = this.mergeConfig(this.getDefaultConfig(), loadedConfig)
-            this.save()
+            this.save(this.mergeConfig(this.getDefaultConfig(), loadedConfig))
         } else {
-            this.config = this.getDefaultConfig()
-            this.save()
+            this.save(this.getDefaultConfig())
         }
     }
 
@@ -874,11 +887,39 @@ class Config {
     }
 
     /**
-     * Save configuration to file
+     * 原子持久化配置快照，仅在成功后发布到内存。
+     * @param {Object} [snapshot=this.config]
      */
-    save() {
-        const content = yaml.stringify(this.config)
-        fs.writeFileSync(this.configPath, content, 'utf-8')
+    save(snapshot = this.config) {
+        const content = yaml.stringify(snapshot)
+        const temporaryPath = path.join(
+            path.dirname(this.configPath),
+            `.${path.basename(this.configPath)}.${process.pid}.${randomUUID()}.tmp`
+        )
+        let fd
+        let temporaryCreated = false
+        try {
+            fd = fs.openSync(temporaryPath, 'wx', 0o600)
+            temporaryCreated = true
+            fs.writeFileSync(fd, content, 'utf-8')
+            fs.fsyncSync(fd)
+            fs.closeSync(fd)
+            fd = undefined
+            fs.renameSync(temporaryPath, this.configPath)
+            temporaryCreated = false
+            this.config = snapshot
+        } finally {
+            if (fd !== undefined) {
+                try {
+                    fs.closeSync(fd)
+                } catch {}
+            }
+            if (temporaryCreated) {
+                try {
+                    fs.unlinkSync(temporaryPath)
+                } catch {}
+            }
+        }
     }
 
     /**
@@ -904,17 +945,40 @@ class Config {
      * @throws {Error} 当 key 含有 __proto__ / constructor / prototype 等危险片段时抛出
      */
     set(key, value) {
-        const keys = key.split('.')
-        assertSafeConfigPath(keys, key)
-        let obj = this.config
-        for (let i = 0; i < keys.length - 1; i++) {
-            if (!obj[keys[i]]) {
-                obj[keys[i]] = {}
-            }
-            obj = obj[keys[i]]
+        if (typeof key !== 'string') {
+            throw new TypeError('配置路径必须是字符串')
         }
-        obj[keys[keys.length - 1]] = value
-        this.save()
+        this.setMany({ [key]: value })
+    }
+
+    /**
+     * 同步事务式替换根键与点分路径，不隐式深度合并。
+     * @param {Object<string, any>} updates - 按自有键的枚举顺序应用替换。
+     * @throws {Error} 校验或持久化失败时保留旧快照。
+     */
+    setMany(updates) {
+        if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+            throw new TypeError('配置更新必须是对象')
+        }
+        const entries = Object.entries(updates)
+        for (const [key] of entries) {
+            assertSafeConfigPath(key.split('.'), key)
+        }
+        if (entries.length === 0) return
+
+        const { snapshot, replacements } = cloneConfigValue({ snapshot: this.config, replacements: entries })
+        for (const [key, value] of replacements) {
+            const keys = key.split('.')
+            let obj = snapshot
+            for (let i = 0; i < keys.length - 1; i++) {
+                if (!Object.hasOwn(obj, keys[i]) || !obj[keys[i]]) {
+                    obj[keys[i]] = {}
+                }
+                obj = obj[keys[i]]
+            }
+            obj[keys[keys.length - 1]] = value
+        }
+        this.save(snapshot)
     }
 }
 

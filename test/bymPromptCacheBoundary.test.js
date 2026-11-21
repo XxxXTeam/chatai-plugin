@@ -67,7 +67,7 @@ for (const stream of [false, true]) {
             assert.ok(JSON.stringify(payload).includes('SELECTED_HISTORY'))
             assert.ok(
                 payload.input.indexOf(background(payload)[0]) <
-                    payload.input.findIndex(x => text(x).includes('SELECTED_HISTORY'))
+                    payload.input.findIndex(x => x !== background(payload)[0] && text(x).includes('SELECTED_HISTORY'))
             )
             assert.ok(!Object.hasOwn(payload, 'transientContextMessages'))
             assert.ok(!Object.hasOwn(payload, 'bymCacheTrace'))
@@ -209,6 +209,33 @@ function toolFixture(options = {}) {
 }
 
 for (const stream of [false, true]) {
+    test(`ordinary group chat without history keeps only current tool exchanges (stream=${stream})`, async () => {
+        const f = toolFixture({
+            settings: { 'context.groupContextSharing': false },
+            history: [user('PREVIOUS_TURN')]
+        })
+        await f.send({ message: 'CURRENT_TURN', stream })
+        await f.send({ message: 'NEXT_TURN', stream })
+
+        assert.equal(f.wires.length, 8)
+        assert.equal(f.selectedReads.length, 0)
+        assert.equal(f.reads.length, 0)
+        assert.equal(f.saves.filter(({ message }) => message.role === 'user').length, 2)
+        assert.ok(f.saves.every(({ conversationId }) => conversationId === 'group:fixture-group'))
+        for (const [index, payload] of f.wires.entries()) {
+            const expected = index < 4 ? 'CURRENT_TURN' : 'NEXT_TURN'
+            assert.deepEqual(payload.input.filter(item => item.role === 'user').map(text), [expected])
+            const calls = payload.input.filter(item => item.type === 'function_call')
+            const results = payload.input.filter(item => item.type === 'function_call_output')
+            assert.equal(calls.length, index % 4)
+            assert.deepEqual(
+                calls.map(call => call.call_id),
+                results.map(result => result.call_id)
+            )
+            assert.ok(results.every(result => result.output === 'TOOL_RESULT'))
+        }
+    })
+
     for (const historyLimit of [3, 9]) {
         for (const skipHistory of [false, true]) {
             test(`BYM retains the original target through three real tool rounds (stream=${stream}, limit=${historyLimit}, skipHistory=${skipHistory})`, async () => {
@@ -314,6 +341,124 @@ for (const stream of [false, true]) {
         assert.deepEqual(options.prebuiltHistory, [])
     })
 }
+
+for (const settings of [
+    { 'context.autoContext.enabled': false },
+    { 'context.groupContextSharing': false, 'context.isolation': { groupUserIsolation: true } }
+]) {
+    test(`history-disabled settings preserve current tools but never reread old turns (${JSON.stringify(settings)})`, async () => {
+        const f = toolFixture({ settings, history: [user('OLD_HISTORY')] })
+        await f.send({ message: 'CURRENT_REQUEST' })
+        assert.equal(f.wires.length, 4)
+        assert.equal(f.reads.length, 0)
+        assert.equal(f.selectedReads.length, 0)
+        for (const [index, payload] of f.wires.entries()) {
+            const users = payload.input.filter(item => item.role === 'user')
+            assert.equal(users.length, 1)
+            assert.ok(text(users[0]).includes('CURRENT_REQUEST'))
+            assert.ok(!JSON.stringify(payload).includes('OLD_HISTORY'))
+            assert.equal(payload.input.filter(item => item.type === 'function_call_output').length, index)
+        }
+    })
+}
+
+test('disabling group sharing does not disable private conversation history', async () => {
+    const f = createBymFixture({
+        settings: { 'context.groupContextSharing': false },
+        history: [user('PRIVATE_HISTORY')]
+    })
+    await f.send({ groupId: null, event: { user_id: 'private_user' } })
+    assert.equal(f.selectedReads.length, 1)
+    assert.equal(f.selectedReads[0][0], 'user:private_user')
+    assert.ok(JSON.stringify(f.wires[0]).includes('PRIVATE_HISTORY'))
+    assert.equal(f.finalOptions[0].disableHistoryRead, false)
+})
+
+test('ordinary chat uses the configured key for locking, history and writes', async () => {
+    const f = createBymFixture({ history: [user('SELECTED_HISTORY')] })
+    const qqbotEvent = { data: { group_id: 'qqbot_open_group' }, sender: { user_id: 'open_id_user' } }
+    const numericEvent = { group_id: 123456, user_id: 789012 }
+    const send = event => f.send({ userId: 'request-user', groupId: null, event })
+
+    const shared = await send(qqbotEvent)
+    f.settings['context.isolation'] = { groupUserIsolation: true }
+    const isolated = await send(qqbotEvent)
+    const numeric = await send(numericEvent)
+    const privateDefault = await send({ user_id: 'open_id_user' })
+    f.settings['context.isolation'].privateIsolation = false
+    const privateShared = await send({ user_id: 'open_id_user' })
+    const keys = [
+        'group:qqbot_open_group',
+        'group:qqbot_open_group:user:open_id_user',
+        'group:123456:user:789012',
+        'user:open_id_user',
+        'private:shared'
+    ]
+    assert.deepEqual(
+        [shared, isolated, numeric, privateDefault, privateShared].map(value => value.conversationId),
+        keys
+    )
+    assert.deepEqual(
+        f.locks,
+        keys.map(key => `chat:${key}`)
+    )
+    assert.deepEqual(
+        f.selectedReads.map(([key]) => key),
+        keys
+    )
+    assert.deepEqual(
+        f.saves.filter(({ message }) => message.role === 'user').map(row => row.conversationId),
+        keys
+    )
+    assert.ok(f.wires.every(payload => JSON.stringify(payload).includes('SELECTED_HISTORY')))
+})
+
+test('chat reset clears only the active key and its bookkeeping', async () => {
+    const f = createBymFixture()
+    await f.clearHistory('open_id_user', 'qqbot_open_group')
+    f.settings['context.isolation'] = { groupUserIsolation: true, privateIsolation: false }
+    await f.clearHistory('open_id_user', 'qqbot_open_group')
+    await f.clearHistory('open_id_user')
+
+    const expected = key => ['marker', 'history', 'session', 'queue'].map(store => [store, key])
+    const active = key => [
+        ['redis', `context:${key}`],
+        ['active_contexts', key]
+    ]
+    assert.deepEqual(f.clears, [
+        ...expected('group:qqbot_open_group'),
+        ['groupCache', 'qqbot_open_group'],
+        ...active('group:qqbot_open_group'),
+        ...expected('group:qqbot_open_group:user:open_id_user'),
+        ['groupCache', 'qqbot_open_group'],
+        ...active('group:qqbot_open_group:user:open_id_user'),
+        ...expected('private:shared'),
+        ...active('private:shared')
+    ])
+    assert.equal(f.safety.blockedImports, 0)
+})
+
+test('error cleanup uses the failed turn key even when settings change during the call', async () => {
+    const f = createBymFixture({
+        settings: { 'features.autoCleanOnError': { enabled: true, notifyUser: false } }
+    })
+    f.chatService._sendMessageImpl = async () => {
+        f.settings['context.isolation'] = { groupUserIsolation: true }
+        throw new Error('fixture failure')
+    }
+    await assert.rejects(f.send(), /fixture failure/)
+    assert.deepEqual(f.locks, ['chat:group:fixture-group'])
+    assert.deepEqual(f.clears, [
+        ['marker', 'group:fixture-group'],
+        ['history', 'group:fixture-group'],
+        ['session', 'group:fixture-group'],
+        ['queue', 'group:fixture-group'],
+        ['groupCache', 'fixture-group'],
+        ['redis', 'context:group:fixture-group'],
+        ['active_contexts', 'group:fixture-group']
+    ])
+    assert.equal(f.safety.blockedImports, 0)
+})
 
 test('transient request snapshots resist adapter mutation without changing caller data', async () => {
     const f = toolFixture()

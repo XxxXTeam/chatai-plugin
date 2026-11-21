@@ -261,7 +261,7 @@ test('MCP 配置解析失败会显式中止且不覆盖原文件或内存快照'
     assert.equal(fs.readFileSync(sandbox.file, 'utf8'), '{invalid-json')
 })
 
-test('addServer 连接失败不落盘、不保留 error server，并且连接日志不泄露凭据', async t => {
+test('addServer 连接失败仍保留配置并进入后台恢复，且连接日志不泄露凭据', async t => {
     const sandbox = createSandbox()
     t.after(() => fs.rmSync(sandbox.root, { recursive: true, force: true }))
     const state = { connects: [], disconnects: [], debug: [] }
@@ -276,20 +276,22 @@ test('addServer 连接失败不落盘、不保留 error server，并且连接日
         }
     })
 
-    await assert.rejects(
-        manager.addServer('broken', {
-            type: 'http',
-            url: 'https://broken.invalid/mcp',
-            marker: 'broken',
-            failConnect: true,
-            headers: { Authorization: 'Bearer should-not-leak' },
-            env: { SERVICE_TOKEN: 'should-not-leak-env' }
-        }),
-        /connect failed/
-    )
+    t.after(() => manager.close())
+    const added = await manager.addServer('broken', {
+        type: 'http',
+        url: 'https://broken.invalid/mcp',
+        marker: 'broken',
+        failConnect: true,
+        headers: { Authorization: 'Bearer should-not-leak' },
+        env: { SERVICE_TOKEN: 'should-not-leak-env' }
+    })
 
-    assert.equal(manager.servers.has('broken'), false)
-    assert.deepEqual(JSON.parse(fs.readFileSync(sandbox.file, 'utf8')), { servers: {} })
+    // 手动添加失败不能让刚录入的地址消失；卡片保留并等待自动重试。
+    assert.equal(added.status, 'retrying')
+    assert.equal(manager.servers.has('broken'), true)
+    assert.equal(manager.serverRetryTimers.has('broken'), true)
+    const persisted = JSON.parse(fs.readFileSync(sandbox.file, 'utf8'))
+    assert.equal(persisted.servers.broken.url, 'https://broken.invalid/mcp')
     const logs = JSON.stringify(state.debug)
     assert.doesNotMatch(logs, /should-not-leak/)
     assert.match(logs, /REDACTED/)

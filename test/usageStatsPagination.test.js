@@ -44,6 +44,57 @@ function stubRedis(rawRecords, { fail = false, connected = true } = {}) {
     return { calls, restore: () => Object.assign(redisClient, original) }
 }
 
+test('getRecord 校验索引位置并分批查找 Redis 中的详情', async () => {
+    const record = makeRecord(1, { request: { model: 'model-a' }, response: { text: 'reply' } })
+    const fake = stubRedis([JSON.stringify(makeRecord(2)), JSON.stringify(record)])
+    usageStats._filterIndex = [{ id: record.id }]
+    try {
+        assert.deepEqual(await usageStats.getRecord(record.id), record)
+        assert.deepEqual(fake.calls, [
+            [0, 0],
+            [0, 49]
+        ])
+    } finally {
+        fake.restore()
+    }
+})
+
+test('getRecord 在 Redis 成功完成查找后确认记录不在保留窗口', async () => {
+    const fake = stubRedis([JSON.stringify(makeRecord(2))])
+    const originalRecent = usageStats.recentStats
+    usageStats.recentStats = [makeRecord(1)]
+    try {
+        assert.equal(await usageStats.getRecord(1), null)
+        assert.deepEqual(fake.calls, [[0, 49]])
+    } finally {
+        fake.restore()
+        usageStats.recentStats = originalRecent
+    }
+})
+
+test('getRecord 在 Redis 读取报错或断连时只回退到匹配的内存记录', async () => {
+    const record = makeRecord(1, { request: { model: 'model-a' }, response: { text: 'reply' } })
+    const originalRecent = usageStats.recentStats
+    usageStats.recentStats = [makeRecord(2), record]
+    try {
+        for (const options of [{ fail: true }, { connected: false }]) {
+            const fake = stubRedis([], options)
+            try {
+                await assert.rejects(usageStats.getRecord(3), { message: '调用记录存储读取失败' })
+                assert.deepEqual(await usageStats.getRecord(record.id), record)
+                assert.deepEqual(fake.calls, [
+                    [0, 49],
+                    [0, 49]
+                ])
+            } finally {
+                fake.restore()
+            }
+        }
+    } finally {
+        usageStats.recentStats = originalRecent
+    }
+})
+
 test('getRecentPaged 先完整筛选再分页，并保留 source alias', async () => {
     const rawRecords = [
         makeRecord(5, { source: 'chat', success: true, timestamp: 5000 }),

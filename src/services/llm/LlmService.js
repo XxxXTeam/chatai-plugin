@@ -356,12 +356,17 @@ export class LlmService {
             try {
                 const sm = await ensureScopeManager()
                 const groupCfg = await sm.getGroupChannelConfig(String(options.groupId))
+                if (options.enforceGroupChannelPolicy && !groupCfg) throw new Error('无法读取群独立渠道设置')
                 const resolved = channelManager.resolveGroupChannel(groupCfg, targetModel, options.groupId)
+                if (options.enforceGroupChannelPolicy && groupCfg?.forbidGlobal && !resolved.channel) {
+                    throw new Error('本群已禁止使用全局模型且无可用群独立渠道')
+                }
                 if (resolved.channel) {
                     channel = resolved.channel
                     targetModel = resolved.model
                 }
             } catch (e) {
+                if (options.enforceGroupChannelPolicy) throw e
                 logger.warn(`[LlmService] 获取群${options.groupId}独立渠道失败: ${e.message}`)
             }
         }

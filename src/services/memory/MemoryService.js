@@ -511,7 +511,7 @@ class MemoryService {
         await this.ensureInit()
         const db = databaseService.db
 
-        const { userId, groupId, category, limit = 20 } = options
+        const { userId, groupId, category, limit = 20, exactGroup = false } = options
 
         if (!query || query.length < 2) {
             return []
@@ -528,7 +528,9 @@ class MemoryService {
             params.push(userId)
         }
 
-        if (groupId) {
+        if (exactGroup && groupId === null) {
+            sql += ' AND group_id IS NULL'
+        } else if (groupId) {
             sql += ' AND group_id = ?'
             params.push(groupId)
         }

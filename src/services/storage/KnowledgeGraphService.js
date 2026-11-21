@@ -16,6 +16,11 @@ import { preserveTargetId } from '../../core/platform/StandardBotIdentity.js'
 import crypto from 'crypto'
 
 const logger = chatLogger
+const SCOPED_RELATIONSHIPS = `
+    FROM kg_relationships r
+    JOIN kg_entities source ON source.entity_id = r.from_entity_id AND source.scope_id = r.scope_id
+    JOIN kg_entities target ON target.entity_id = r.to_entity_id AND target.scope_id = r.scope_id
+`
 
 /**
  * 带 HTTP 语义的知识图谱领域错误。
@@ -161,6 +166,9 @@ class KnowledgeGraphService {
         // 同一作用域与名称生成稳定 ID；完全相同的重复创建直接返回，避免制造空版本
         const existing = this.getEntity(entityId)
         if (existing) {
+            if (existing.scopeId !== normalized.scopeId) {
+                throw new KnowledgeGraphError('实体标识冲突', 409)
+            }
             const updates = {}
             if (normalized.type !== existing.entityType) {
                 updates.type = normalized.type
@@ -246,14 +254,14 @@ class KnowledgeGraphService {
     /**
      * 更新实体
      */
-    updateEntity(entityId, updates) {
+    updateEntity(entityId, updates, scopeId = null) {
         const normalizedEntityId = requiredString(entityId, 'entityId')
         if (!isPlainObject(updates)) {
             throw new KnowledgeGraphError('实体更新数据必须为 JSON 对象')
         }
 
         const existing = this.getEntity(normalizedEntityId)
-        if (!existing) {
+        if (!existing || (scopeId !== null && existing.scopeId !== scopeId)) {
             throw new KnowledgeGraphError(`实体不存在: ${normalizedEntityId}`, 404)
         }
 
@@ -324,15 +332,22 @@ class KnowledgeGraphService {
     /**
      * 删除实体（软删除，保留历史）
      */
-    deleteEntity(entityId, reason = '手动删除') {
+    deleteEntity(entityId, reason = '手动删除', scopeId = null) {
         const db = this._getDb()
-        const existing = this.getEntity(entityId)
-
-        if (!existing) return false
 
         // 历史、关系、实体三步删除必须原子提交，
         // 否则中途失败会留下指向已删实体的悬空关系
         const runDelete = db.transaction(() => {
+            const existing = this.getEntity(entityId)
+            if (!existing || (scopeId !== null && existing.scopeId !== scopeId)) return false
+            const relatedRelationships = this.getEntityRelationships(entityId)
+            if (
+                scopeId !== null &&
+                relatedRelationships.length !== this.getEntityRelationships(entityId, 'both', scopeId).length
+            ) {
+                throw new KnowledgeGraphError('实体存在不可管理的关联关系，请由后台管理员处理', 403)
+            }
+
             // 保存删除历史
             this._saveEntityHistory(entityId, {
                 name: existing.name,
@@ -345,7 +360,6 @@ class KnowledgeGraphService {
             })
 
             // 关联关系也必须留下删除快照；否则经实体删除和直接删除关系会产生两套历史语义。
-            const relatedRelationships = this.getEntityRelationships(entityId)
             for (const relationship of relatedRelationships) {
                 this._saveRelationshipHistory(relationship.relationshipId, {
                     fromEntityId: relationship.fromEntityId,
@@ -369,8 +383,9 @@ class KnowledgeGraphService {
 
             // 删除实体
             db.prepare('DELETE FROM kg_entities WHERE entity_id = ?').run(entityId)
+            return true
         })
-        runDelete()
+        if (!runDelete()) return false
 
         logger.debug(`[KnowledgeGraph] 删除实体: ${entityId}`)
         return true
@@ -397,18 +412,21 @@ class KnowledgeGraphService {
     /**
      * 获取实体历史版本
      */
-    getEntityHistory(entityId, limit = 10) {
+    getEntityHistory(entityId, limit = 10, scopeId = null) {
         const normalizedEntityId = requiredString(entityId, 'entityId')
         const normalizedLimit = boundedInteger(limit, 'limit', 10, 1, 500)
         const db = this._getDb()
         const stmt = db.prepare(`
             SELECT * FROM kg_entity_history
             WHERE entity_id = ?
+            ${scopeId === null ? '' : 'AND scope_id = ?'}
             ORDER BY version DESC, id DESC
             LIMIT ?
         `)
 
-        return stmt.all(normalizedEntityId, normalizedLimit).map(row => ({
+        const params =
+            scopeId === null ? [normalizedEntityId, normalizedLimit] : [normalizedEntityId, scopeId, normalizedLimit]
+        return stmt.all(...params).map(row => ({
             id: row.id,
             entityId: row.entity_id,
             version: row.version,
@@ -528,7 +546,7 @@ class KnowledgeGraphService {
      * @param {string|null} [scopeId=null] - 作用域；null 表示全部作用域
      * @returns {{entityCount:number, relationshipCount:number, typeStats:Record<string,number>}} 统计结果
      */
-    getScopeStats(scopeId = null) {
+    getScopeStats(scopeId = null, { scopedRelationships = false } = {}) {
         const normalizedScopeId =
             scopeId === null || scopeId === undefined || scopeId === '' ? null : requiredString(scopeId, 'scopeId')
         const db = this._getDb()
@@ -536,8 +554,11 @@ class KnowledgeGraphService {
             ? db.prepare('SELECT COUNT(*) AS count FROM kg_entities WHERE scope_id = ?').get(normalizedScopeId).count
             : db.prepare('SELECT COUNT(*) AS count FROM kg_entities').get().count
         const relationshipCount = normalizedScopeId
-            ? db.prepare('SELECT COUNT(*) AS count FROM kg_relationships WHERE scope_id = ?').get(normalizedScopeId)
-                  .count
+            ? db
+                  .prepare(
+                      `SELECT COUNT(*) AS count ${scopedRelationships ? SCOPED_RELATIONSHIPS : 'FROM kg_relationships r'} WHERE r.scope_id = ?`
+                  )
+                  .get(normalizedScopeId).count
             : db.prepare('SELECT COUNT(*) AS count FROM kg_relationships').get().count
         const typeRows = normalizedScopeId
             ? db
@@ -717,6 +738,14 @@ class KnowledgeGraphService {
 
         const existing = this.getRelationship(relationshipId)
         if (existing) {
+            if (
+                existing.scopeId !== normalized.scopeId ||
+                existing.fromEntityId !== normalized.fromEntityId ||
+                existing.toEntityId !== normalized.toEntityId ||
+                existing.relationType !== normalized.relationType
+            ) {
+                throw new KnowledgeGraphError('关系标识冲突', 409)
+            }
             if (normalized.properties === undefined) return existing
             if (isDeepStrictEqual(normalized.properties, existing.properties)) return existing
             return this.updateRelationship(relationshipId, normalized)
@@ -912,14 +941,20 @@ class KnowledgeGraphService {
     /**
      * 删除关系
      */
-    deleteRelationship(relationshipId, reason = '手动删除') {
+    deleteRelationship(relationshipId, reason = '手动删除', scopeId = null) {
         const normalizedRelationshipId = requiredString(relationshipId, 'relationshipId')
         const db = this._getDb()
-        const existing = this.getRelationship(normalizedRelationshipId)
-
-        if (!existing) return false
 
         const runDelete = db.transaction(() => {
+            const existing = this.getRelationship(normalizedRelationshipId)
+            if (!existing) return false
+            if (
+                scopeId !== null &&
+                (existing.scopeId !== scopeId ||
+                    this.getEntity(existing.fromEntityId)?.scopeId !== scopeId ||
+                    this.getEntity(existing.toEntityId)?.scopeId !== scopeId)
+            )
+                return false
             this._saveRelationshipHistory(normalizedRelationshipId, {
                 fromEntityId: existing.fromEntityId,
                 toEntityId: existing.toEntityId,
@@ -932,34 +967,39 @@ class KnowledgeGraphService {
             })
 
             db.prepare('DELETE FROM kg_relationships WHERE relationship_id = ?').run(normalizedRelationshipId)
+            return true
         })
-        runDelete()
-
-        return true
+        return runDelete()
     }
 
     /**
      * 获取实体的所有关系
      */
-    getEntityRelationships(entityId, direction = 'both') {
+    getEntityRelationships(entityId, direction = 'both', scopeId = null) {
         const normalizedEntityId = requiredString(entityId, 'entityId')
         if (!['both', 'incoming', 'outgoing'].includes(direction)) {
             throw new KnowledgeGraphError('direction 只能是 both、incoming 或 outgoing')
         }
 
         const db = this._getDb()
-        let sql = 'SELECT * FROM kg_relationships WHERE '
+        let sql = `SELECT r.* ${scopeId === null ? 'FROM kg_relationships r' : SCOPED_RELATIONSHIPS} WHERE `
         if (direction === 'outgoing') {
-            sql += 'from_entity_id = ?'
+            sql += 'r.from_entity_id = ?'
         } else if (direction === 'incoming') {
-            sql += 'to_entity_id = ?'
+            sql += 'r.to_entity_id = ?'
         } else {
-            sql += 'from_entity_id = ? OR to_entity_id = ?'
+            sql += '(r.from_entity_id = ? OR r.to_entity_id = ?)'
         }
 
-        const stmt = db.prepare(sql)
         const params = direction === 'both' ? [normalizedEntityId, normalizedEntityId] : [normalizedEntityId]
-        return stmt.all(...params).map(row => this._parseRelationshipRow(row))
+        if (scopeId !== null) {
+            sql += ' AND r.scope_id = ?'
+            params.push(scopeId)
+        }
+        return db
+            .prepare(sql)
+            .all(...params)
+            .map(row => this._parseRelationshipRow(row))
     }
 
     /**
@@ -976,7 +1016,7 @@ class KnowledgeGraphService {
         const maxNodes = boundedInteger(options.maxNodes, 'maxNodes', 200, 1, 1000)
         const maxEdges = boundedInteger(options.maxEdges, 'maxEdges', 400, 0, 5000)
         const rootEntity = this.getEntity(normalizedEntityId)
-        if (!rootEntity) {
+        if (!rootEntity || (options.scopedRelationships === true && !normalizedScopes.includes(rootEntity.scopeId))) {
             throw new KnowledgeGraphError(`实体不存在: ${normalizedEntityId}`, 404)
         }
 
@@ -1000,7 +1040,11 @@ class KnowledgeGraphService {
             visited.add(id)
 
             if (currentDepth < normalizedDepth) {
-                const rels = this.getEntityRelationships(id)
+                const rels = this.getEntityRelationships(
+                    id,
+                    'both',
+                    options.scopedRelationships === true ? rootEntity.scopeId : null
+                )
                 for (const rel of rels) {
                     if (normalizedScopes.length > 0 && !normalizedScopes.includes(rel.scopeId)) {
                         continue
@@ -1238,34 +1282,41 @@ class KnowledgeGraphService {
     }
 
     /**
-     * 归一化图谱作用域 ID 中的用户/群标识。
-     *
-     * QQBot 适配器下同名用户在不同协议里主体 ID 不同（OpenID vs 数字 QQ），
-     * preserveTargetId 保证 QQBot 的任意 ID 都以字符串原样保留，其他适配器的
-     * 纯数字 ID 归一为 number，避免同一实体裂出多套作用域节点。
-     * 无 bot 上下文时按原始值处理（保持既有行为）。
-     *
-     * @param {string|number} rawUserId - 原始用户 ID
-     * @param {string|number|null} rawGroupId - 原始群 ID
-     * @returns {{userId: string, groupId: string|null}} 归一化后的作用域输入
+     * 按既有 preserveTargetId 规则生成直接会话作用域，不修改持久化键。
+     * @param {string|number} userId - 可信调用方的用户 ID
+     * @param {string|number|null} [groupId=null] - 可信调用方的群 ID
+     * @param {Object} [bot=globalThis.Bot] - 事件 Bot；兼容旧自动注入调用方
+     * @returns {{userId: string, groupId: string|null, scopeIds: string[]}} 有序的直接会话读范围
      */
-    _normalizeScopeTarget(userId, groupId) {
-        const bot = globalThis.Bot
-        const normalizedUserId = String(preserveTargetId(bot, userId) ?? userId)
-        const normalizedGroupId =
-            groupId === null || groupId === undefined || groupId === ''
-                ? null
-                : String(preserveTargetId(bot, groupId) ?? groupId)
-        return { userId: normalizedUserId, groupId: normalizedGroupId }
+    getSessionScopes(userId, groupId = null, bot = globalThis.Bot) {
+        const normalizeId = (id, field) => {
+            if (typeof id !== 'string' && !Number.isSafeInteger(id)) {
+                throw new KnowledgeGraphError(`无法识别会话 ${field}`)
+            }
+            const value = String(preserveTargetId(bot, id))
+            // 既有存储键使用冒号分段；拒绝歧义标识，不改写已存数据。
+            if (!value || value !== value.trim() || value.includes(':')) {
+                throw new KnowledgeGraphError(`无法识别会话 ${field}`)
+            }
+            return value
+        }
+        const normalizedUserId = normalizeId(userId, 'userId')
+        const normalizedGroupId = groupId === null || groupId === '' ? null : normalizeId(groupId, 'groupId')
+        const userScope = `user:${normalizedUserId}`
+        const groupScope = normalizedGroupId === null ? null : `group:${normalizedGroupId}`
+        return {
+            userId: normalizedUserId,
+            groupId: normalizedGroupId,
+            scopeIds: groupScope
+                ? [`${groupScope}:${userScope}`, userScope, groupScope, 'global']
+                : [userScope, 'global']
+        }
     }
 
     /**
      * 获取用户的知识上下文（用于对话）
      */
     getKnowledgeContext(userId, groupId = null, options = {}) {
-        const scopeTarget = this._normalizeScopeTarget(userId, groupId)
-        const normalizedUserId = requiredString(scopeTarget.userId, 'userId')
-        const normalizedGroupId = scopeTarget.groupId === null ? null : requiredString(scopeTarget.groupId, 'groupId')
         if (!isPlainObject(options)) {
             throw new KnowledgeGraphError('options 必须为 JSON 对象')
         }
@@ -1275,25 +1326,14 @@ class KnowledgeGraphService {
 
         const maxEntities = boundedInteger(options.maxEntities, 'maxEntities', 15, 1, 200)
         const includeRelations = options.includeRelations !== false
-        const scopeIds = []
-        if (normalizedGroupId) {
-            scopeIds.push(`group:${normalizedGroupId}:user:${normalizedUserId}`)
-        }
-        scopeIds.push(`user:${normalizedUserId}`)
-        if (normalizedGroupId) {
-            scopeIds.push(`group:${normalizedGroupId}`)
-        }
-        scopeIds.push('global')
-
-        for (const scopeId of [...scopeIds]) {
-            const shared = this.getAccessibleScopes(scopeId)
-            for (const share of shared) {
-                if (!scopeIds.includes(share.sourceScopeId)) {
-                    scopeIds.push(share.sourceScopeId)
-                }
-            }
+        let { scopeIds } = this.getSessionScopes(userId, groupId, options.bot)
+        if (options.scopeId !== undefined) {
+            if (!scopeIds.includes(options.scopeId)) throw new KnowledgeGraphError('作用域不在当前会话授权范围内', 403)
+            scopeIds = [options.scopeId]
         }
 
+        // 共享表只定义了存储格式，未定义任何授予读取的 share_type。
+        // entityTypes 是将来的授权上限，不是授权本身；未识别的规则不扩大直接会话作用域。
         const entitiesMap = new Map()
         for (const scopeId of scopeIds) {
             const entities = this.listEntities(scopeId, { limit: maxEntities })
@@ -1309,7 +1349,7 @@ class KnowledgeGraphService {
         if (includeRelations && entities.length > 0) {
             const entityIds = new Set(entities.map(entity => entity.entityId))
             for (const entity of entities) {
-                const rels = this.getEntityRelationships(entity.entityId)
+                const rels = this.getEntityRelationships(entity.entityId, 'both', entity.scopeId)
                 for (const rel of rels) {
                     if (entityIds.has(rel.fromEntityId) && entityIds.has(rel.toEntityId)) {
                         relationships.push(rel)

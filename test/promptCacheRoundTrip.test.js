@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import vm from 'node:vm'
 import crypto from 'node:crypto'
 import test from 'node:test'
+import { buildGroupAttention } from '../src/services/llm/GroupAttention.js'
 import {
     getChannelConfigSignature,
     isRealDelegateSuccessSource
@@ -165,6 +166,7 @@ export function createCacheRoundTripFixture({
         delegateRequest,
         PromptCacheService,
         buildGroupEnvironmentPrompt: () => '',
+        buildGroupAttention,
         AUTO_CLEAN_NOTICE: '',
         imageService: {},
         historyManager: {},

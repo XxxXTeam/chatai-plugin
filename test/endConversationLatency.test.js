@@ -129,6 +129,32 @@ for (const App of [AIManagement, AICommands]) {
         }
     })
 
+    test(`${App.name}: settlement and reset honor group and private isolation settings`, async t => {
+        const original = config.config.context
+        config.config.context = { isolation: { groupUserIsolation: true, privateIsolation: false } }
+        t.after(() => {
+            config.config.context = original
+        })
+
+        for (const [groupId, key] of [
+            ['qqbot_open_group', 'group:qqbot_open_group:user:open_id_user'],
+            [null, 'private:shared']
+        ]) {
+            const f = fixture(App)
+            f.app.e = { sender: { user_id: 'open_id_user' }, data: { group_id: groupId } }
+            try {
+                await f.app.endConversation()
+                await flush()
+                assert.deepEqual(f.events[0], ['snapshot', key, 'open_id_user'])
+                assert.deepEqual(f.events[1], ['clear', 'open_id_user', groupId])
+                assert.equal(f.settlements[0].options.groupId, groupId)
+            } finally {
+                f.release()
+                await flush()
+            }
+        }
+    })
+
     test(`${App.name}: background failure does not change successful confirmation`, async () => {
         const f = fixture(App, { settleError: true })
         const command = f.app.endConversation()

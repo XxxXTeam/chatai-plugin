@@ -113,6 +113,7 @@ router.get('/usage/recent', async (req, res) => {
 
 // GET /api/stats/usage/record/:id - 单条调用记录完整详情（列表只返回投影字段，详情点开再取）
 router.get('/usage/record/:id', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store')
     try {
         const record = await usageStats.getRecord(req.params.id)
         if (!record) return res.status(404).json(ApiResponse.fail(null, '记录不存在'))

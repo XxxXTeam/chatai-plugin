@@ -28,45 +28,40 @@ function clampLimit(value, fallback) {
 }
 
 /**
- * 解析作用域 ID：优先显式传入，其次从当前事件推导，最后退回全局。
- * 支持的取值：
- * - 'global'：全局共享；
- * - 'user:<ID>'：用户个人信息；
- * - 'group:<ID>'：群内共享；
- * - 'group:<ID>:user:<ID>'：某人在某群内的记忆。
+ * 从请求事件推导读写范围。工具参数只用于匹配当前身份或缩小范围。
+ * @param {Object} service - 图谱服务
  * @param {Object} args - 工具参数
- * @param {Object} ctx - MCP 上下文
- * @returns {{scopeId: string, mode: string}} 作用域与推导方式
+ * @param {Object} ctx - MCP 请求上下文
+ * @param {boolean} [write=false] - 是否为写操作
  */
-function resolveScopeId(args, ctx) {
-    if (args.scope_id) return { scopeId: String(args.scope_id), mode: 'explicit' }
-
-    const e = ctx.getEvent()
-    if (!e) return { scopeId: 'global', mode: 'global' }
-
-    const groupId = e.group_id?.toString()
-    const userId = e.user_id?.toString()
-    if (groupId && userId) {
-        return { scopeId: `group:${groupId}:user:${userId}`, mode: 'group_user' }
+function resolveScopes(service, args, ctx, write = false) {
+    const event = ctx?.getEvent?.()
+    if (!event || event.discuss_id != null || (event.isGroup && (event.group_id == null || event.group_id === ''))) {
+        throw new Error('缺少可识别的会话事件')
     }
-    if (groupId) return { scopeId: `group:${groupId}`, mode: 'group' }
-    if (userId) return { scopeId: `user:${userId}`, mode: 'user' }
-    return { scopeId: 'global', mode: 'global' }
+    const bot = event.bot ?? ctx.getBot?.() ?? globalThis.Bot
+    const { userId, groupId, scopeIds: sessionScopes } = service.getSessionScopes(event.user_id, event.group_id, bot)
+    if (
+        (args.user_id !== undefined && args.user_id !== userId) ||
+        (args.group_id !== undefined && (groupId === null || args.group_id !== groupId))
+    ) {
+        throw new Error('指定身份不属于当前会话')
+    }
+    const allowed = write ? [sessionScopes[0]] : sessionScopes
+    const explicit = args.scope_id !== undefined
+    if (explicit && !allowed.includes(args.scope_id)) {
+        throw new Error('作用域不在当前会话授权范围内')
+    }
+    const scopeIds = explicit ? [args.scope_id] : allowed
+    const mode = explicit ? 'explicit' : groupId === null ? 'user' : 'group_user'
+    return { userId, groupId, bot, scopeIds, scopeId: scopeIds[0], mode }
 }
 
-/** 允许查询的实体会话作用域名（当用户未传 scope_id 时使用） */
-async function resolveSearchScopes(args, ctx) {
-    if (args.scope_id) return [String(args.scope_id)]
-    const e = ctx.getEvent()
-    if (!e) return []
-    const scopes = []
-    const groupId = e.group_id?.toString()
-    const userId = e.user_id?.toString()
-    if (groupId && userId) scopes.push(`group:${groupId}:user:${userId}`)
-    if (userId) scopes.push(`user:${userId}`)
-    if (groupId) scopes.push(`group:${groupId}`)
-    scopes.push('global')
-    return scopes
+/** 查找会话授权范围内的实体；缺失和无权限使用同一结果。 */
+function requireEntity(service, entityId, scopeIds) {
+    const entity = service.getEntity(String(entityId))
+    if (!entity || !scopeIds.includes(entity.scopeId)) throw new Error('当前作用域内未找到实体')
+    return entity
 }
 
 /**
@@ -95,8 +90,9 @@ export const knowledgeGraphTools = [
         inputSchema: {
             type: 'object',
             properties: {
-                user_id: { type: 'string', description: '用户ID（不填则使用当前用户，仅限查询）' },
-                group_id: { type: 'string', description: '群号（不填则使用当前群）' },
+                user_id: { type: 'string', description: '可选，必须与当前归一化用户 ID 一致' },
+                group_id: { type: 'string', description: '可选，必须与当前归一化群 ID 一致' },
+                scope_id: { type: 'string', description: '可选，仅查询当前会话允许读取的一个作用域' },
                 max_entities: {
                     type: 'integer',
                     description: '最大返回实体数，默认15',
@@ -112,13 +108,10 @@ export const knowledgeGraphTools = [
         handler: async (args, ctx) => {
             try {
                 const service = await getKnowledgeGraphService()
-                const e = ctx.getEvent()
-                const userId = args.user_id || e?.user_id?.toString()
-                if (!userId) {
-                    return { success: false, error: '需要 user_id 参数或在会话中使用' }
-                }
-                const groupId = args.group_id || e?.group_id?.toString() || null
-                const context = service.getKnowledgeContext(String(userId), groupId ? String(groupId) : null, {
+                const { userId, groupId, bot } = resolveScopes(service, args, ctx)
+                const context = service.getKnowledgeContext(userId, groupId, {
+                    bot,
+                    scopeId: args.scope_id,
                     maxEntities: clampLimit(args.max_entities, 15),
                     includeRelations: args.include_relations !== false
                 })
@@ -152,7 +145,7 @@ export const knowledgeGraphTools = [
         handler: async (args, ctx) => {
             try {
                 const service = await getKnowledgeGraphService()
-                const { scopeId, mode } = resolveScopeId(args, ctx)
+                const { scopeId, mode } = resolveScopes(service, args, ctx)
                 const entities = service.listEntities(scopeId, {
                     limit: clampLimit(args.limit, DEFAULT_ENTITY_LIMIT),
                     ...(args.type ? { type: args.type } : {})
@@ -177,6 +170,7 @@ export const knowledgeGraphTools = [
             type: 'object',
             properties: {
                 query: { type: 'string', description: '实体名称关键词' },
+                scope_id: { type: 'string', description: '可选，仅查询当前会话允许读取的一个作用域' },
                 type: { type: 'string', description: '按实体类型筛选', enum: ENTITY_TYPE_ENUM },
                 limit: {
                     type: 'integer',
@@ -190,8 +184,8 @@ export const knowledgeGraphTools = [
         handler: async (args, ctx) => {
             try {
                 const service = await getKnowledgeGraphService()
-                const scopes = await resolveSearchScopes(args, ctx)
-                const entities = service.searchEntities(String(args.query), scopes, {
+                const { scopeIds } = resolveScopes(service, args, ctx)
+                const entities = service.searchEntities(String(args.query), scopeIds, {
                     limit: clampLimit(args.limit, 10),
                     ...(args.type ? { type: args.type } : {})
                 })
@@ -218,7 +212,7 @@ export const knowledgeGraphTools = [
                 type: { type: 'string', description: '实体类型', enum: ENTITY_TYPE_ENUM },
                 scope_id: {
                     type: 'string',
-                    description: '作用域ID（不填则按当前会话推导，如 group:123:user:456）'
+                    description: '只可写入当前会话的个人作用域，默认自动推导'
                 },
                 properties: {
                     type: 'object',
@@ -230,7 +224,7 @@ export const knowledgeGraphTools = [
         handler: async (args, ctx) => {
             try {
                 const service = await getKnowledgeGraphService()
-                const { scopeId, mode } = resolveScopeId(args, ctx)
+                const { scopeId, mode } = resolveScopes(service, args, ctx, true)
                 const properties = args.properties && typeof args.properties === 'object' ? args.properties : {}
                 const entity = service.createEntity({
                     name: String(args.name),
@@ -259,9 +253,10 @@ export const knowledgeGraphTools = [
             },
             required: ['entity_id']
         },
-        handler: async (args, _ctx) => {
+        handler: async (args, ctx) => {
             try {
                 const service = await getKnowledgeGraphService()
+                const { scopeId } = resolveScopes(service, args, ctx, true)
                 const updates = {}
                 if (args.name) updates.name = String(args.name)
                 if (args.type) updates.type = args.type
@@ -269,10 +264,11 @@ export const knowledgeGraphTools = [
                 if (Object.keys(updates).length === 0) {
                     return { success: false, error: '没有要更新的字段' }
                 }
-                const entity = service.updateEntity(String(args.entity_id), {
-                    ...updates,
-                    changeReason: '工具调用更新'
-                })
+                const entity = service.updateEntity(
+                    String(args.entity_id),
+                    { ...updates, changeReason: '工具调用更新' },
+                    scopeId
+                )
                 return { success: true, entity: toEntityBrief(entity) }
             } catch (err) {
                 return { success: false, error: `更新实体失败: ${err.message}` }
@@ -288,10 +284,11 @@ export const knowledgeGraphTools = [
             properties: { entity_id: { type: 'string', description: '实体ID' } },
             required: ['entity_id']
         },
-        handler: async (args, _ctx) => {
+        handler: async (args, ctx) => {
             try {
                 const service = await getKnowledgeGraphService()
-                const deleted = service.deleteEntity(String(args.entity_id), '工具调用删除')
+                const { scopeId } = resolveScopes(service, args, ctx, true)
+                const deleted = service.deleteEntity(String(args.entity_id), '工具调用删除', scopeId)
                 return { success: deleted, entity_id: args.entity_id }
             } catch (err) {
                 return { success: false, error: `删除实体失败: ${err.message}` }
@@ -310,10 +307,12 @@ export const knowledgeGraphTools = [
             },
             required: ['entity_id']
         },
-        handler: async (args, _ctx) => {
+        handler: async (args, ctx) => {
             try {
                 const service = await getKnowledgeGraphService()
-                const history = service.getEntityHistory(String(args.entity_id), clampLimit(args.limit, 10))
+                const { scopeIds } = resolveScopes(service, args, ctx)
+                const entity = requireEntity(service, args.entity_id, scopeIds)
+                const history = service.getEntityHistory(entity.entityId, clampLimit(args.limit, 10), entity.scopeId)
                 return { success: true, entity_id: args.entity_id, count: history.length, history }
             } catch (err) {
                 return { success: false, error: `获取实体历史失败: ${err.message}` }
@@ -329,10 +328,12 @@ export const knowledgeGraphTools = [
             properties: { entity_id: { type: 'string', description: '实体ID' } },
             required: ['entity_id']
         },
-        handler: async (args, _ctx) => {
+        handler: async (args, ctx) => {
             try {
                 const service = await getKnowledgeGraphService()
-                const relationships = service.getEntityRelationships(String(args.entity_id))
+                const { scopeIds } = resolveScopes(service, args, ctx)
+                const entity = requireEntity(service, args.entity_id, scopeIds)
+                const relationships = service.getEntityRelationships(entity.entityId, 'both', entity.scopeId)
                 return {
                     success: true,
                     entity_id: args.entity_id,
@@ -361,7 +362,7 @@ export const knowledgeGraphTools = [
                 from_entity: { type: 'string', description: '起点实体ID或精确名称（优先当作ID）' },
                 to_entity: { type: 'string', description: '终点实体ID或精确名称（优先当作ID）' },
                 relation_type: { type: 'string', description: '关系类型（如 knows/likes/works_at）' },
-                scope_id: { type: 'string', description: '作用域ID（不填则按当前会话推导）' },
+                scope_id: { type: 'string', description: '只可写入当前会话的个人作用域，默认自动推导' },
                 properties: { type: 'object', description: '关系属性' }
             },
             required: ['from_entity', 'to_entity', 'relation_type']
@@ -369,13 +370,13 @@ export const knowledgeGraphTools = [
         handler: async (args, ctx) => {
             try {
                 const service = await getKnowledgeGraphService()
-                const { scopeId, mode } = resolveScopeId(args, ctx)
+                const { scopeId, mode } = resolveScopes(service, args, ctx, true)
                 const resolveEntityId = nameOrId => {
                     const direct = service.getEntity(String(nameOrId))
-                    if (direct) return direct.entityId
+                    if (direct?.scopeId === scopeId) return direct.entityId
                     const found = service.findEntity(String(nameOrId), scopeId)
                     if (found) return found.entityId
-                    throw new Error(`作用域 ${scopeId} 中未找到实体: ${nameOrId}`)
+                    throw new Error('当前作用域内未找到关系端点')
                 }
                 const fromEntityId = resolveEntityId(args.from_entity)
                 const toEntityId = resolveEntityId(args.to_entity)
@@ -412,10 +413,11 @@ export const knowledgeGraphTools = [
             properties: { relationship_id: { type: 'string', description: '关系ID' } },
             required: ['relationship_id']
         },
-        handler: async (args, _ctx) => {
+        handler: async (args, ctx) => {
             try {
                 const service = await getKnowledgeGraphService()
-                const deleted = service.deleteRelationship(String(args.relationship_id), '工具调用删除')
+                const { scopeId } = resolveScopes(service, args, ctx, true)
+                const deleted = service.deleteRelationship(String(args.relationship_id), '工具调用删除', scopeId)
                 return { success: deleted, relationship_id: args.relationship_id }
             } catch (err) {
                 return { success: false, error: `删除关系失败: ${err.message}` }
@@ -435,11 +437,14 @@ export const knowledgeGraphTools = [
             },
             required: ['entity_id']
         },
-        handler: async (args, _ctx) => {
+        handler: async (args, ctx) => {
             try {
                 const service = await getKnowledgeGraphService()
-                const depth = clampLimit(args.depth, 1)
-                const subgraph = service.querySubgraph(String(args.entity_id), depth)
+                const { scopeIds } = resolveScopes(service, args, ctx)
+                const depth = Math.min(3, clampLimit(args.depth, 1))
+                const subgraph = service.querySubgraph(String(args.entity_id), depth, scopeIds, {
+                    scopedRelationships: true
+                })
                 return { success: true, entity_id: args.entity_id, depth, subgraph }
             } catch (err) {
                 return { success: false, error: `查询子图失败: ${err.message}` }
@@ -453,14 +458,14 @@ export const knowledgeGraphTools = [
         inputSchema: {
             type: 'object',
             properties: {
-                scope_id: { type: 'string', description: '作用域ID（不填则为当前会话作用域；传 null 查全局合计）' }
+                scope_id: { type: 'string', description: '可选，仅统计当前会话允许读取的一个作用域' }
             }
         },
         handler: async (args, ctx) => {
             try {
                 const service = await getKnowledgeGraphService()
-                const scopeId = args.scope_id === 'null' ? null : args.scope_id || resolveScopeId(args, ctx).scopeId
-                const stats = service.getScopeStats(scopeId)
+                const { scopeId } = resolveScopes(service, args, ctx)
+                const stats = service.getScopeStats(scopeId, { scopedRelationships: true })
                 return { success: true, scope_id: scopeId, stats }
             } catch (err) {
                 return { success: false, error: `获取图谱统计失败: ${err.message}` }

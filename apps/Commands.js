@@ -5,6 +5,7 @@
 import config from '../config/config.js'
 import { chatService } from '../src/services/llm/ChatService.js'
 import { memoryManager } from '../src/services/storage/MemoryManager.js'
+import { memoryClearService } from '../src/services/memory/MemoryClearService.js'
 import { memoryLlmScheduler } from '../src/services/memory/MemoryLlmScheduler.js'
 import { databaseService } from '../src/services/storage/DatabaseService.js'
 import { renderService } from '../src/services/media/RenderService.js'
@@ -391,10 +392,7 @@ export class AICommands extends plugin {
     async endConversation() {
         const e = this.e
         try {
-            const userId = e.user_id || e.sender?.user_id || 'unknown'
-            const groupId = e.group_id || null
-            // 与 ChatService 保持一致的 conversationId 格式
-            const conversationId = groupId ? `group:${groupId}` : `user:${userId}`
+            const { userId, groupId, conversationId } = chatService.resolveConversation({ event: e, userId: 'unknown' })
 
             // 获取清理前的统计
             databaseService.init()
@@ -444,41 +442,16 @@ export class AICommands extends plugin {
     async clearMemory() {
         const e = this.e
         try {
-            const userId = e.user_id || e.sender?.user_id || 'unknown'
-            const groupId = e.group_id || null
-            const fullUserId = groupId ? `${groupId}_${userId}` : String(userId)
-
-            await memoryManager.init()
-
-            // 获取清理前的统计
-            const userMemories = (await memoryManager.getMemories(String(userId))) || []
-            let groupUserMemories = []
-            if (groupId) {
-                groupUserMemories = (await memoryManager.getMemories(fullUserId)) || []
-            }
-            const totalMemories = userMemories.length + groupUserMemories.length
-
-            // 执行清理
-            await memoryManager.clearMemory(String(userId))
-            if (groupId) {
-                await memoryManager.clearMemory(fullUserId)
-            }
-
-            // 构建反馈
-            if (totalMemories === 0) {
-                await this.reply('📭 当前没有记忆数据需要清除', true)
-            } else {
-                const feedbackLines = [
-                    '✅ 已清除记忆数据',
-                    `━━━━━━━━━━━━`,
-                    `🧠 清除了 ${totalMemories} 条记忆`,
-                    userMemories.length > 0 ? `   · 个人记忆: ${userMemories.length} 条` : '',
-                    groupUserMemories.length > 0 ? `   · 群聊记忆: ${groupUserMemories.length} 条` : '',
-                    ``,
-                    `💡 AI将不再记得之前的信息`
-                ].filter(Boolean)
-                await this.reply(feedbackLines.join('\n'), true)
-            }
+            const { userId, groupId } = chatService.resolveConversation({ event: e })
+            const scope = e.isGroup || groupId != null ? 'group' : 'global'
+            const result = memoryClearService.clearPersonalMemories({ userId, groupId, scope })
+            const scopeLabel = scope === 'group' ? '当前群内你本人的长期记忆' : '你本人的全局长期记忆'
+            const feedbackLines = [
+                `已清除${scopeLabel} ${result.deletedCount} 条`,
+                `平铺记忆 ${result.deleted.memories} 条，结构化记忆 ${result.deleted.structured_memories} 条。`,
+                result.notice
+            ]
+            await this.reply(feedbackLines.join('\n'), true)
         } catch (error) {
             logger.error('[AI-Commands] Clear memory error:', error)
             await this.reply('清除记忆失败: ' + error.message, true)
@@ -493,10 +466,7 @@ export class AICommands extends plugin {
             await channelManager.init()
             await presetManager.init()
 
-            const userId = e.user_id || e.sender?.user_id || 'unknown'
-            const groupId = e.group_id || null
-            // 与 ChatService 保持一致的 conversationId 格式
-            const conversationId = groupId ? `group:${groupId}` : `user:${userId}`
+            const { userId, groupId, conversationId } = chatService.resolveConversation({ event: e, userId: 'unknown' })
 
             // 获取对话历史
             const messages = databaseService.getMessages(conversationId, 100)

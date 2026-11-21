@@ -403,7 +403,7 @@ export class SkillsAgent {
      *
      * Skills 模块未初始化时回退到 SkillsConfig 的 DEFAULT_CONFIG，
      * 避免在此处重复维护一份易漂移的默认值
-     * @returns {{ timeout: number, maxParallel: number, retryOnError: boolean, maxRetries: number, cacheResults: boolean, cacheTTL: number }}
+     * @returns {{ timeout: number, maxParallel: number, retryOnError: boolean, maxRetries: number }}
      */
     _getExecutionConfig() {
         try {
@@ -493,7 +493,7 @@ export class SkillsAgent {
 
         // 从 skills.yaml 读取执行配置
         const execConfig = this._getExecutionConfig()
-        const { timeout, retryOnError, maxRetries, cacheResults, cacheTTL } = execConfig
+        const { timeout, retryOnError, maxRetries } = execConfig
 
         const startTime = Date.now()
         let lastError = null
@@ -510,8 +510,6 @@ export class SkillsAgent {
 
                 // 带超时包装
                 const callPromise = mcpManager.callTool(skill.name, filled, {
-                    useCache: cacheResults,
-                    cacheTTL: cacheTTL,
                     serverName: skill.serverName,
                     userId: this.userId,
                     groupId: this.groupId,
@@ -1023,8 +1021,6 @@ export function convertMcpTools(mcpTools, requestContext = null) {
                 const startTime = Date.now()
                 try {
                     const result = await mcpManager.callTool(tool.name, args, {
-                        useCache: true,
-                        cacheTTL: 60000,
                         context: requestContext,
                         serverName: tool.serverName
                     })
