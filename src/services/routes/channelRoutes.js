@@ -11,8 +11,10 @@ import { resolveTemperature } from '../llm/TemperatureResolver.js'
 import { channelDisplayHealthStore } from '../health/channelDisplayHealth.js'
 
 import { ApiResponse } from './shared.js'
+import { createModelTestUsage } from './modelTestUsage.js'
 
 const router = express.Router()
+const isTestResponseClosed = res => res.destroyed || res.writableEnded
 
 /**
  * 规范化上游返回的模型列表
@@ -183,6 +185,8 @@ router.post('/test', async (req, res) => {
     let healthTicket = null
     let healthOutcomeRecorded = false
     let channelName = id || '临时测试'
+    let testUsage
+    let delegated
 
     try {
         // channelManager 未初始化时 get() 恒返回 null，带 id 的测试会被误判成渠道不存在，故与其他路由一致先 init
@@ -290,6 +294,7 @@ router.post('/test', async (req, res) => {
                 chatLogger.info(`[渠道测试] 模型重定向: ${testModel} -> ${actualTestModel}`)
             }
             healthRun = await channelDisplayHealthStore.beginHealthRun(channel, healthRunId)
+            if (isTestResponseClosed(res)) return
             healthTicket = healthRun.beginModel(testModel)
         }
         const maxTokens = advanced?.llm?.maxTokens || 100
@@ -317,16 +322,20 @@ router.post('/test', async (req, res) => {
                 : {})
         }
 
-        let replyText = ''
-        let apiUsage = null
-        let reportedModel = null
-
         /*
          * 渠道连通性测试经统一委托执行：锁定渠道只测指定渠道/当前 Key/指定模型。
          * 委托器走 sendMessage（非流式），与"仅需最终文本"的测试语义一致；
          * 流式逐块行为仅为前端进度展示所需，测试最终结果仍以完整回复文本为准。
          */
-        const delegated = await delegateRequest({
+        testUsage = createModelTestUsage(statsService, {
+            channelId: id || 'test',
+            channelName,
+            model: testModel,
+            saved: Boolean(id),
+            isClosed: () => isTestResponseClosed(res)
+        })
+        if (isTestResponseClosed(res)) return
+        delegated = await testUsage.dispatch(delegateRequest, {
             userMessage: { role: 'user', content: [{ type: 'text', text: testMessage }] },
             initialModel: actualTestModel,
             initialChannel: testChannel,
@@ -336,37 +345,26 @@ router.post('/test', async (req, res) => {
             source: 'channel-test',
             lockChannel: true
         })
+        if (!delegated) return // Closed before the first adapter send.
         const response = delegated.response
         if (!response || !response.contents || !Array.isArray(response.contents)) {
+            const error = 'API响应格式不正确'
+            const usageWrite = testUsage.record({ success: false, delegated, error, duration: Date.now() - startTime })
             healthRun?.recordResult(healthTicket, { success: false, completedAt: Date.now() })
             healthOutcomeRecorded = true
-            return res.status(500).json(ApiResponse.fail(null, '连接失败: API响应格式不正确'))
+            await usageWrite
+            if (isTestResponseClosed(res)) return
+            return res.status(500).json(ApiResponse.fail(null, `连接失败: ${error}`))
         }
-        replyText = response.contents
+        const replyText = response.contents
             .filter(c => c && c.type === 'text')
             .map(c => c.text)
             .join('')
-        apiUsage = response.usage
-        reportedModel = response.model || null
+        const elapsed = Date.now() - startTime
+        const usageWrite = testUsage.record({ success: true, delegated, responseText: replyText, duration: elapsed })
         healthRun?.recordResult(healthTicket, { success: true, completedAt: Date.now() })
         healthOutcomeRecorded = true
-
-        const elapsed = Date.now() - startTime
-
-        await statsService.recordApiCall({
-            channelId: id || 'test',
-            channelName,
-            model: testModel,
-            reportedModel,
-            keyIndex: usedKeyIndex,
-            keyName: usedKeyName,
-            strategy: usedStrategy,
-            duration: elapsed,
-            success: true,
-            source: 'test',
-            responseText: replyText || '',
-            apiUsage
-        })
+        await usageWrite
 
         if (id) {
             const channel = channelManager.get(id)
@@ -378,6 +376,7 @@ router.post('/test', async (req, res) => {
             }
         }
 
+        if (isTestResponseClosed(res)) return
         res.json(
             ApiResponse.ok({
                 success: true,
@@ -390,20 +389,10 @@ router.post('/test', async (req, res) => {
         )
     } catch (error) {
         const elapsed = Date.now() - startTime
+        const usageWrite = testUsage?.record({ success: false, delegated, error: error.message, duration: elapsed })
         chatLogger.error('[测试渠道] 错误:', error.message)
         if (!healthOutcomeRecorded) healthRun?.recordResult(healthTicket, { success: false, completedAt: Date.now() })
-
-        await statsService.recordApiCall({
-            channelId: id || 'test',
-            channelName,
-            model: models?.[0] || 'unknown',
-            keyIndex: usedKeyIndex,
-            keyName: usedKeyName,
-            duration: elapsed,
-            success: false,
-            error: error.message,
-            source: 'test'
-        })
+        await usageWrite
 
         if (id) {
             const channel = channelManager.get(id)
@@ -414,7 +403,7 @@ router.post('/test', async (req, res) => {
             }
         }
 
-        res.status(500).json(ApiResponse.fail(null, `连接失败: ${error.message}`))
+        if (!isTestResponseClosed(res)) res.status(500).json(ApiResponse.fail(null, `连接失败: ${error.message}`))
     }
 })
 
@@ -555,9 +544,12 @@ async function runBatchTest(req, res) {
     const results = []
 
     const testSingleModel = async model => {
+        if (isTestResponseClosed(res)) return
         const healthTicket = healthRun.beginModel(model)
         const startTime = Date.now()
         let keyInfo = null
+        let testUsage
+        let delegated
         try {
             let apiKey = channel.apiKey
             if (channel.apiKeys && channel.apiKeys.length > 0) {
@@ -578,7 +570,14 @@ async function runBatchTest(req, res) {
                 channel
             })
             // 批量连通性测试经统一委托执行：锁定渠道只测指定渠道/当前 Key/指定模型
-            const delegated = await delegateRequest({
+            testUsage = createModelTestUsage(statsService, {
+                channelId,
+                channelName: channel.name,
+                model,
+                isClosed: () => isTestResponseClosed(res)
+            })
+            if (isTestResponseClosed(res)) return
+            delegated = await testUsage.dispatch(delegateRequest, {
                 userMessage: { role: 'user', content: [{ type: 'text', text: '说一声你好' }] },
                 initialModel: model,
                 initialChannel: channel,
@@ -603,6 +602,7 @@ async function runBatchTest(req, res) {
                 source: 'channel-batch-test',
                 lockChannel: true
             })
+            if (!delegated) return
             const response = delegated.response
 
             const elapsed = Date.now() - startTime
@@ -619,14 +619,24 @@ async function runBatchTest(req, res) {
                 response: replyText.substring(0, 100),
                 keyInfo: keyInfo ? { name: keyInfo.keyName, index: keyInfo.keyIndex, strategy: keyInfo.strategy } : null
             }
+            const usageWrite = testUsage.record({
+                success: true,
+                delegated,
+                responseText: replyText,
+                duration: elapsed
+            })
             healthRun.recordResult(healthTicket, { success: true, completedAt: Date.now() })
+            await usageWrite
             return result
         } catch (error) {
+            const elapsed = Date.now() - startTime
+            const usageWrite = testUsage?.record({ success: false, delegated, error: error.message, duration: elapsed })
             healthRun.recordResult(healthTicket, { success: false, completedAt: Date.now() })
+            await usageWrite
             return {
                 model,
                 success: false,
-                elapsed: Date.now() - startTime,
+                elapsed,
                 error: error.message,
                 // 失败时同样回传命中的 Key：面板需要展示"是哪个 Key 失败"，仅报模型名无法定位多 Key 渠道
                 keyInfo: keyInfo ? { name: keyInfo.keyName, index: keyInfo.keyIndex, strategy: keyInfo.strategy } : null
@@ -636,11 +646,13 @@ async function runBatchTest(req, res) {
 
     // 并发执行测试
     for (let i = 0; i < testModels.length; i += batchSize) {
+        if (isTestResponseClosed(res)) return
         const batch = testModels.slice(i, i + batchSize)
         const batchResults = await Promise.all(batch.map(testSingleModel))
         results.push(...batchResults)
     }
 
+    if (isTestResponseClosed(res)) return
     const successCount = results.filter(r => r.success).length
     res.json(
         ApiResponse.ok({
@@ -660,7 +672,7 @@ router.post('/batch-test', async (req, res) => {
         await runBatchTest(req, res)
     } catch (error) {
         chatLogger.error('[批量测试] 错误:', error)
-        if (!res.headersSent) res.status(500).json(ApiResponse.fail(null, error.message))
+        if (!res.headersSent && !isTestResponseClosed(res)) res.status(500).json(ApiResponse.fail(null, error.message))
     }
 })
 
@@ -674,6 +686,8 @@ router.post('/test-model', async (req, res) => {
     let healthRun = null
     let healthTicket = null
     let healthOutcomeRecorded = false
+    let testUsage
+    let delegated
     try {
         if (!channelId || !model) {
             return res.status(400).json(ApiResponse.fail(null, 'channelId and model are required'))
@@ -690,6 +704,7 @@ router.post('/test-model', async (req, res) => {
         }
 
         healthRun = await channelDisplayHealthStore.beginHealthRun(channel, healthRunId)
+        if (isTestResponseClosed(res)) return
         healthTicket = healthRun.beginModel(model)
 
         let apiKey = channel.apiKey
@@ -714,7 +729,14 @@ router.post('/test-model', async (req, res) => {
             channel
         })
         // 单模型连通性测试经统一委托执行：锁定渠道只测指定渠道/当前 Key/指定模型
-        const delegated = await delegateRequest({
+        testUsage = createModelTestUsage(statsService, {
+            channelId,
+            channelName: channel.name,
+            model,
+            isClosed: () => isTestResponseClosed(res)
+        })
+        if (isTestResponseClosed(res)) return
+        delegated = await testUsage.dispatch(delegateRequest, {
             userMessage: { role: 'user', content: [{ type: 'text', text: '说一声你好' }] },
             initialModel: model,
             initialChannel: channel,
@@ -739,6 +761,7 @@ router.post('/test-model', async (req, res) => {
             source: 'channel-single-test',
             lockChannel: true
         })
+        if (!delegated) return
         const response = delegated.response
 
         const elapsed = Date.now() - startTime
@@ -748,8 +771,11 @@ router.post('/test-model', async (req, res) => {
                 .map(c => c.text)
                 .join('') || ''
 
+        const usageWrite = testUsage.record({ success: true, delegated, responseText: replyText, duration: elapsed })
         healthRun?.recordResult(healthTicket, { success: true, completedAt: Date.now() })
         healthOutcomeRecorded = true
+        await usageWrite
+        if (isTestResponseClosed(res)) return
         res.json(
             ApiResponse.ok({
                 model,
@@ -765,14 +791,18 @@ router.post('/test-model', async (req, res) => {
          * 原先用 ok 包住 success:false 会让网络层表现为"请求成功"，失败原因只剩一条易被忽略的 toast。
          * error 字段与 data 形状保留，兼容旧调用方对 data.success / data.error 的读取。
          */
+        const elapsed = Date.now() - startTime
+        const usageWrite = testUsage?.record({ success: false, delegated, error: error.message, duration: elapsed })
         chatLogger.error('[单模型测试] 错误:', error.message)
         if (!healthOutcomeRecorded) healthRun?.recordResult(healthTicket, { success: false, completedAt: Date.now() })
+        await usageWrite
+        if (isTestResponseClosed(res)) return
         res.json(
             ApiResponse.fail(
                 {
                     model,
                     success: false,
-                    elapsed: Date.now() - startTime,
+                    elapsed,
                     error: error.message,
                     keyInfo: keyInfo
                         ? { name: keyInfo.keyName, index: keyInfo.keyIndex, strategy: keyInfo.strategy }

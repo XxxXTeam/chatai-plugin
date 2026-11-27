@@ -679,6 +679,7 @@ class UsageStats {
             }
             if (hasValue(safeFilter.source)) {
                 const sourceAliases = {
+                    test: ['test', 'batch-test'],
                     memory_group: ['memory_group', '群记忆总结', '群记忆', '时间段记忆总结'],
                     memory_user: ['memory_user', '记忆总结', '用户记忆'],
                     memory_extract: ['memory_extract', '记忆提取'],

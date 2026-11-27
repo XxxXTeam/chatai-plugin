@@ -2,6 +2,7 @@ import express from 'express'
 import { channelManager } from '../llm/ChannelManager.js'
 import { statsService } from '../stats/StatsService.js'
 import { ApiResponse } from './shared.js'
+import { createModelTestUsage } from './modelTestUsage.js'
 import { chatLogger } from '../../core/utils/logger.js'
 // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 历史遗留导入，暂保留
 import config from '../../../config/config.js'
@@ -121,6 +122,8 @@ async function runBatchTestSse(req, res) {
         const startTime = Date.now()
         const healthTicket = healthRun.beginModel(model)
         let healthOutcomeRecorded = false
+        let testUsage
+        let delegated
         running++
 
         sendEvent('testing', { model, index: idx, running })
@@ -144,7 +147,14 @@ async function runBatchTestSse(req, res) {
             /* 统一委托调度：锁定渠道只测指定渠道/当前 Key/指定模型 */
             const { delegateRequest } = await import('../llm/LlmDelegator.js')
             if (testState.aborted || res.destroyed || res.writableEnded) return null
-            const delegated = await delegateRequest({
+            testUsage = createModelTestUsage(statsService, {
+                channelId,
+                channelName: channel.name,
+                model,
+                source: 'batch-test',
+                isClosed: () => testState.aborted || res.destroyed || res.writableEnded
+            })
+            delegated = await testUsage.dispatch(delegateRequest, {
                 userMessage: { role: 'user', content: [{ type: 'text', text: '你好' }] },
                 initialModel: model,
                 initialChannel: channel,
@@ -154,6 +164,7 @@ async function runBatchTestSse(req, res) {
                 source: 'batch-test',
                 lockChannel: true
             })
+            if (!delegated) return null
             const response = delegated.response
 
             const elapsed = Date.now() - startTime
@@ -171,6 +182,12 @@ async function runBatchTestSse(req, res) {
                 response: replyText.substring(0, 100),
                 keyInfo: keyInfo ? { name: keyInfo.keyName, index: keyInfo.keyIndex } : null
             }
+            const usageWrite = testUsage.record({
+                success: true,
+                delegated,
+                responseText: replyText,
+                duration: elapsed
+            })
             if (!testState.aborted) {
                 healthRun.recordResult(healthTicket, { success: true, completedAt: Date.now() })
                 healthOutcomeRecorded = true
@@ -178,29 +195,15 @@ async function runBatchTestSse(req, res) {
 
             results.push(result)
             sendEvent('result', result)
-
-            // 记录统计
-            await statsService.recordApiCall({
-                channelId,
-                channelName: channel.name,
-                model,
-                reportedModel: response?.model || null,
-                keyIndex: keyInfo?.keyIndex ?? -1,
-                keyName: keyInfo?.keyName ?? '',
-                duration: elapsed,
-                success: true,
-                source: 'batch-test',
-                responseText: replyText,
-                apiUsage: response?.usage
-            })
-
+            await usageWrite
             return result
         } catch (error) {
+            const elapsed = Date.now() - startTime
+            const usageWrite = testUsage?.record({ success: false, delegated, error: error.message, duration: elapsed })
             if (!testState.aborted && !healthOutcomeRecorded) {
                 healthRun.recordResult(healthTicket, { success: false, completedAt: Date.now() })
                 healthOutcomeRecorded = true
             }
-            const elapsed = Date.now() - startTime
             const result = {
                 model,
                 index: idx,
@@ -210,18 +213,7 @@ async function runBatchTestSse(req, res) {
             }
             results.push(result)
             sendEvent('result', result)
-
-            // 记录失败统计
-            await statsService.recordApiCall({
-                channelId,
-                channelName: channel.name,
-                model,
-                duration: elapsed,
-                success: false,
-                error: error.message,
-                source: 'batch-test'
-            })
-
+            await usageWrite
             return result
         } finally {
             running--
@@ -387,6 +379,8 @@ router.post('/quick-test', async (req, res) => {
     let healthRun = null
     let healthTicket = null
     let healthOutcomeRecorded = false
+    let testUsage
+    let delegated
 
     try {
         let apiKey = channel.apiKey
@@ -410,7 +404,13 @@ router.post('/quick-test', async (req, res) => {
         /* 统一委托调度：锁定渠道只测指定渠道/当前 Key/指定模型 */
         const { delegateRequest } = await import('../llm/LlmDelegator.js')
         if (aborted || res.destroyed || res.writableEnded) return
-        const delegated = await delegateRequest({
+        testUsage = createModelTestUsage(statsService, {
+            channelId,
+            channelName: channel.name,
+            model: requestModel,
+            isClosed: () => aborted || res.destroyed || res.writableEnded
+        })
+        delegated = await testUsage.dispatch(delegateRequest, {
             userMessage: { role: 'user', content: [{ type: 'text', text: message }] },
             initialModel: requestModel,
             initialChannel: channel,
@@ -423,6 +423,7 @@ router.post('/quick-test', async (req, res) => {
             source: 'quick-test',
             lockChannel: true
         })
+        if (!delegated) return
         const response = delegated.response
 
         const elapsed = Date.now() - startTime
@@ -432,6 +433,7 @@ router.post('/quick-test', async (req, res) => {
                 .map(c => c.text)
                 .join('') || ''
 
+        const usageWrite = testUsage.record({ success: true, delegated, responseText: replyText, duration: elapsed })
         if (!aborted) {
             healthRun.recordResult(healthTicket, { success: true, completedAt: Date.now() })
             healthOutcomeRecorded = true
@@ -443,18 +445,21 @@ router.post('/quick-test', async (req, res) => {
             response: replyText,
             keyInfo: keyInfo ? { name: keyInfo.keyName, index: keyInfo.keyIndex } : null
         })
+        await usageWrite
     } catch (error) {
+        const elapsed = Date.now() - startTime
+        const usageWrite = testUsage?.record({ success: false, delegated, error: error.message, duration: elapsed })
         if (!aborted && !healthOutcomeRecorded) {
             healthRun?.recordResult(healthTicket, { success: false, completedAt: Date.now() })
             healthOutcomeRecorded = true
         }
-        const elapsed = Date.now() - startTime
         sendEvent('error', {
             success: false,
             model: model || channel.models?.[0],
             elapsed,
             error: error.message
         })
+        await usageWrite
     } finally {
         if (!res.writableEnded) {
             res.end()
