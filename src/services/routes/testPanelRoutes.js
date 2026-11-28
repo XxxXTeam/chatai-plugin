@@ -38,7 +38,7 @@ function sseResponse(res) {
  * @returns {Promise<void>}
  */
 async function runBatchTestSse(req, res) {
-    const { channelId, models, clearPrevious = true, healthRunId } = req.body || {}
+    const { channelId, models, clearPrevious = true, healthRunId, stream } = req.body || {}
     if (healthRunId !== undefined && !channelDisplayHealthStore.isValidRunId(healthRunId)) {
         return res.status(400).json(ApiResponse.fail(null, 'healthRunId 格式无效'))
     }
@@ -159,7 +159,7 @@ async function runBatchTestSse(req, res) {
                 initialModel: model,
                 initialChannel: channel,
                 clientBaseOptions: {},
-                requestOptions: { model, maxToken: 50, temperature: testTemperature },
+                requestOptions: { model, maxToken: 50, temperature: testTemperature, ...(stream ? { stream: true } : {}) },
                 event: null,
                 source: 'batch-test',
                 lockChannel: true
@@ -339,7 +339,7 @@ router.get('/active-tests', async (req, res) => {
 
 // POST /api/test-panel/quick-test - 快速测试单个模型（SSE，防止长耗时请求挂起）
 router.post('/quick-test', async (req, res) => {
-    const { channelId, model, message = '说一声你好', healthRunId } = req.body || {}
+    const { channelId, model, message = '说一声你好', healthRunId, stream } = req.body || {}
     const startTime = Date.now()
     if (healthRunId !== undefined && !channelDisplayHealthStore.isValidRunId(healthRunId)) {
         return res.status(400).json(ApiResponse.fail(null, 'healthRunId 格式无效'))
@@ -417,7 +417,8 @@ router.post('/quick-test', async (req, res) => {
             clientBaseOptions: {},
             requestOptions: {
                 model: requestModel,
-                maxToken: 100
+                maxToken: 100,
+                ...(stream ? { stream: true } : {})
             },
             event: null,
             source: 'quick-test',
