@@ -68,7 +68,7 @@ export function channelSupportsModel(channel, model) {
  * @param {Object} channel - 渠道对象
  * @param {Object} [baseOptions] - 基底客户端选项（不含渠道字段）
  * @param {Object} [requestMeta] - 请求元信息 { model }
- * @returns {Promise<{client: Object|null, keyIndex: number}>}
+ * @returns {Promise<{client: Object|null, keyIndex: number, keyName?: string, strategy?: string}>}
  */
 export async function buildClientForChannel(channel, baseOptions = {}, requestMeta = {}) {
     try {
@@ -114,7 +114,7 @@ export async function buildClientForChannel(channel, baseOptions = {}, requestMe
             channel,
             enableTools: baseOptions.enableTools !== false && !!baseOptions.preSelectedTools?.length
         })
-        return { client, keyIndex: keyInfo.keyIndex }
+        return { client, keyIndex: keyInfo.keyIndex, keyName: keyInfo.keyName, strategy: keyInfo.strategy }
     } catch (error) {
         logger.debug(`[LlmDelegator] 构造渠道客户端失败: ${channel?.name}, ${error.message}`)
         return { client: null, keyIndex: -1 }
@@ -168,6 +168,9 @@ function hasTextContent(response) {
  * @param {Function} [params.resolveChannelForModel] - (model) => Promise<Object|null>，备选/主模型选渠
  * @param {Function} [params.onClientBuilt] - (channel, client) => void，委托器重建客户端后回调
  *   （供调用方补挂中间消息回调等一次性注册逻辑；初始客户端复用时不触发）
+ * @param {Object} [params.modelTestObserver] - locked tests only; synchronous, non-throwing hooks.
+ *   shouldCancelBeforeSend() can stop an unsent test (null result); onSend({ keyIndex, keyName, strategy }) and
+ *   onResponse(model, usage) observe only adapter send metadata, never the client or response body.
  * @param {Function} [params.clientFactory] - (channel, baseOptions, { model }) => Promise<{client, keyIndex}>，
  *   自定义客户端构造器（默认 buildClientForChannel；测试/特殊场景可注入 mock 客户端）
  * @param {Object} [params.event] - Yunzai 事件对象（notifyOnFallback / reply 使用）
@@ -190,6 +193,7 @@ export async function delegateRequest(params) {
         resolveToolChoiceForChannel = null,
         resolveChannelForModel = null,
         onClientBuilt = null,
+        modelTestObserver = null,
         clientFactory = null,
         event = null,
         source = 'delegate',
@@ -197,7 +201,9 @@ export async function delegateRequest(params) {
         lockChannel = false
     } = params
 
+    const testObserver = lockChannel ? modelTestObserver : null
     await channelManager.init()
+    if (testObserver?.shouldCancelBeforeSend?.()) return null
 
     // 调用方未显式给模型时，从请求选项/初始客户端渠道信息兜底
     // （如测试进程 config 为空、总结入口只传 requestOptions 的场景）
@@ -396,6 +402,7 @@ export async function delegateRequest(params) {
         // lockChannel 场景只允许使用锁定渠道，缺失时直接失败（不自动选渠）
         let currentChannel = null
         let currentKeyIndex = -1
+        let builtKeyInfo
         let currentClient = null
         let clientChannelSignature = null
         const captureChannelSignature = channel => {
@@ -481,6 +488,7 @@ export async function delegateRequest(params) {
         const retryBudget = maxRetries
 
         while (retryCount <= retryBudget) {
+            if (testObserver?.shouldCancelBeforeSend?.()) return null
             retryStats.totalAttempts++
             try {
                 if (!lockChannel && channelRegistered && !channelSupportsModel(currentChannel, model)) {
@@ -495,6 +503,10 @@ export async function delegateRequest(params) {
                         throw new Error(`渠道 ${currentChannel.name} 客户端构造失败`)
                     }
                     currentClient = built.client
+                    if (testObserver) {
+                        const { keyIndex, keyName, strategy } = built
+                        builtKeyInfo = { keyIndex, keyName, strategy }
+                    }
                     if (onClientBuilt) {
                         try {
                             await onClientBuilt(currentChannel, currentClient)
@@ -525,7 +537,10 @@ export async function delegateRequest(params) {
                 logger.debug(
                     `[LlmDelegator] ${source} 发送: channel=${currentChannel.name}, model=${finalOptions.model}, key=${currentKeyIndex}`
                 )
+                if (testObserver?.shouldCancelBeforeSend?.()) return null
+                testObserver?.onSend?.(builtKeyInfo)
                 const result = await currentClient.sendMessage(userMessage, finalOptions)
+                testObserver?.onResponse?.(result?.model, result?.usage)
                 if (result?.model) {
                     upstreamReportedModel = result.model
                 }
@@ -641,6 +656,7 @@ export async function delegateRequest(params) {
                 }
                 break
             } catch (error) {
+                if (testObserver?.shouldCancelBeforeSend?.()) return null
                 lastError = error
                 const errorMsg = error.message || ''
                 const errorType = error.code === MODEL_MISMATCH ? 'model-mismatch' : classifyRetryError(error).type
@@ -745,6 +761,7 @@ export async function delegateRequest(params) {
             }
 
             const ok = await runModelPass(model, isMainModel)
+            if (ok === null) return null
             if (ok) break
 
             if (!response && !lastError) {

@@ -129,6 +129,52 @@ test('getRecentPaged 先完整筛选再分页，并保留 source alias', async (
     }
 })
 
+test('the test source includes historical SSE batch calls without expanding other source filters', async t => {
+    const fake = stubRedis(
+        [
+            makeRecord(7, { source: 'test', success: false }),
+            makeRecord(6, { source: 'chat' }),
+            makeRecord(5, { source: 'test' }),
+            makeRecord(4, { source: 'channel-batch-test' }),
+            makeRecord(3, { source: 'batch-test' }),
+            makeRecord(2, { source: 'test', channelId: 'other' }),
+            makeRecord(1, { source: 'batch-test', success: false })
+        ].map(record => JSON.stringify(record))
+    )
+    t.after(fake.restore)
+
+    const records = await usageStats.getRecent(10, { source: 'test' })
+    assert.deepEqual(
+        records.map(r => [r.id, r.source]),
+        [
+            [7, 'test'],
+            [5, 'test'],
+            [3, 'batch-test'],
+            [2, 'test'],
+            [1, 'batch-test']
+        ]
+    )
+
+    const page = await usageStats.getRecentPaged(2, 1, { source: 'test', channelId: 'channel-a', success: true })
+    assert.deepEqual(
+        page.records.map(r => r.id),
+        [3]
+    )
+    assert.deepEqual(page.pagination, { page: 2, limit: 1, total: 2, totalPages: 2, hasMore: false })
+
+    for (const [source, ids] of [
+        ['batch-test', [3, 1]],
+        ['channel-batch-test', [4]],
+        ['chat', [6]]
+    ]) {
+        const exact = await usageStats.getRecent(10, { source })
+        assert.deepEqual(
+            exact.map(r => r.id),
+            ids
+        )
+    }
+})
+
 test('getRecentPaged 无筛选使用 Redis 原生范围切片并返回准确分页', async () => {
     const rawRecords = Array.from({ length: 250 }, (_, index) => JSON.stringify(makeRecord(250 - index)))
     const fake = stubRedis(rawRecords)
