@@ -539,7 +539,28 @@ export async function delegateRequest(params) {
                 )
                 if (testObserver?.shouldCancelBeforeSend?.()) return null
                 testObserver?.onSend?.(builtKeyInfo)
-                const result = await currentClient.sendMessage(userMessage, finalOptions)
+                const useStream = Boolean(finalOptions?.stream) && typeof currentClient.streamMessage === 'function'
+                let result
+                if (useStream) {
+                    const streamHistory = Array.isArray(userMessage) ? userMessage : [userMessage]
+                    const stream = await currentClient.streamMessage(streamHistory, finalOptions)
+                    let streamText = ''
+                    for await (const chunk of stream) {
+                        if (typeof chunk === 'string') {
+                            streamText += chunk
+                        } else if (chunk && typeof chunk === 'object') {
+                            const piece = chunk.text ?? chunk.content ?? chunk.delta?.content ?? ''
+                            if (typeof piece === 'string') streamText += piece
+                        }
+                    }
+                    result = {
+                        contents: [{ type: 'text', text: streamText }],
+                        model: finalOptions.model,
+                        usage: {}
+                    }
+                } else {
+                    result = await currentClient.sendMessage(userMessage, finalOptions)
+                }
                 testObserver?.onResponse?.(result?.model, result?.usage)
                 if (result?.model) {
                     upstreamReportedModel = result.model

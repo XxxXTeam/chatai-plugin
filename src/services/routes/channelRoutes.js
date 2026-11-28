@@ -170,7 +170,8 @@ router.post('/test', async (req, res) => {
         openaiApiInterface,
         experimental,
         openaiResponses,
-        healthRunId
+        healthRunId,
+        stream
     } = req.body || {}
     const startTime = Date.now()
 
@@ -340,7 +341,7 @@ router.post('/test', async (req, res) => {
             initialModel: actualTestModel,
             initialChannel: testChannel,
             clientBaseOptions: {},
-            requestOptions: options,
+            requestOptions: { ...options, ...(stream ? { stream: true } : {}) },
             event: null,
             source: 'channel-test',
             lockChannel: true
@@ -513,7 +514,7 @@ router.post('/fetch-models', async (req, res) => {
  * @returns {Promise<void>}
  */
 async function runBatchTest(req, res) {
-    const { channelId, models, concurrency, healthRunId } = req.body || {}
+    const { channelId, models, concurrency, healthRunId, stream } = req.body || {}
 
     if (healthRunId !== undefined && !channelDisplayHealthStore.isValidRunId(healthRunId)) {
         return res.status(400).json(ApiResponse.fail(null, 'healthRunId 格式无效'))
@@ -680,7 +681,7 @@ router.post('/batch-test', async (req, res) => {
 router.post('/test-model', async (req, res) => {
     const startTime = Date.now()
     // channelId / model 必须定义在 try 之外：下方 catch 块会引用 model 拼装失败响应
-    const { channelId, model, healthRunId } = req.body || {}
+    const { channelId, model, healthRunId, stream } = req.body || {}
     // keyInfo 同理：catch 需要回传命中的 Key，声明在 try 内会让 catch 引用不到
     let keyInfo = null
     let healthRun = null
@@ -755,7 +756,8 @@ router.post('/test-model', async (req, res) => {
                 thinkingVendorControl: thinkingOptions.thinkingVendorControl,
                 ...(thinkingOptions.reasoningBudgetTokens !== undefined
                     ? { reasoningBudgetTokens: thinkingOptions.reasoningBudgetTokens }
-                    : {})
+                    : {}),
+                ...(stream ? { stream: true } : {})
             },
             event: null,
             source: 'channel-single-test',

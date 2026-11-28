@@ -44,7 +44,7 @@ function credentialLiterals(channel) {
 // One usage write per model that reached an adapter send, independent of HTTP/SSE delivery.
 export function createModelTestUsage(
     statsService,
-    { channelId, channelName, model, source = 'test', saved = true, isClosed = () => false }
+    { channelId, channelName, model, source = 'test', saved = true, stream = false, isClosed = () => false }
 ) {
     let sent = false
     let pendingWrite
@@ -70,6 +70,7 @@ export function createModelTestUsage(
                 ...keyInfo,
                 duration,
                 success,
+                stream: Boolean(stream),
                 source,
                 responseText,
                 error: safeError,
@@ -83,6 +84,9 @@ export function createModelTestUsage(
     return {
         dispatch(delegateRequest, options) {
             const channel = options.initialChannel
+            if (options?.requestOptions?.stream !== undefined) {
+                stream = Boolean(options.requestOptions.stream)
+            }
             credentials = credentialLiterals(channel)
             const modelTestObserver = {
                 shouldCancelBeforeSend: () => !sent && isClosed(),
