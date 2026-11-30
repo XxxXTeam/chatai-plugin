@@ -539,24 +539,32 @@ export async function delegateRequest(params) {
                 )
                 if (testObserver?.shouldCancelBeforeSend?.()) return null
                 testObserver?.onSend?.(builtKeyInfo)
-                const useStream = Boolean(finalOptions?.stream) && typeof currentClient.streamMessage === 'function'
+                // 只有锁定渠道的连通性测试直接消费流式分片。正式对话由 sendMessage 处理历史和工具。
+                const useTestStream =
+                    lockChannel && finalOptions.stream === true && typeof currentClient.streamMessage === 'function'
                 let result
-                if (useStream) {
+                if (useTestStream) {
                     const streamHistory = Array.isArray(userMessage) ? userMessage : [userMessage]
                     const stream = await currentClient.streamMessage(streamHistory, finalOptions)
                     let streamText = ''
+                    let streamUsage = {}
                     for await (const chunk of stream) {
                         if (typeof chunk === 'string') {
                             streamText += chunk
                         } else if (chunk && typeof chunk === 'object') {
+                            if (chunk.type === 'usage') {
+                                if (chunk.usage) streamUsage = chunk.usage
+                                continue
+                            }
+                            if (chunk.type === 'reasoning') continue
                             const piece = chunk.text ?? chunk.content ?? chunk.delta?.content ?? ''
                             if (typeof piece === 'string') streamText += piece
                         }
                     }
                     result = {
                         contents: [{ type: 'text', text: streamText }],
-                        model: finalOptions.model,
-                        usage: {}
+                        model: streamUsage.model || finalOptions.model,
+                        usage: streamUsage
                     }
                 } else {
                     result = await currentClient.sendMessage(userMessage, finalOptions)

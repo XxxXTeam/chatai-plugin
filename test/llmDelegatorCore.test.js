@@ -395,3 +395,71 @@ describe('delegateRequest 生命周期与统计', () => {
         channelManager.channels.delete('map-ch')
     })
 })
+
+describe('delegateRequest 流式测试与正式请求隔离', () => {
+    const usage = { input_tokens: 20000, output_tokens: 20, input_tokens_details: { cached_tokens: 12000 } }
+    const backgrounds = [{ role: 'user', content: [{ type: 'text', text: '本轮背景' }] }]
+    const history = [{ role: 'assistant', content: [{ type: 'text', text: '前一条回复' }] }]
+
+    test('正式流式请求保留上下文、工具结果和真实用量', async () => {
+        const channel = makeChannel('chat-stream', { models: ['fixture'] })
+        const result = await runDelegate(
+            {
+                source: 'chat',
+                initialModel: 'fixture',
+                initialChannel: channel,
+                requestOptions: { stream: true, prebuiltHistory: history, transientContextMessages: backgrounds },
+                initialClient: {
+                    options: { keyIndex: 0 },
+                    async sendMessage(_message, options) {
+                        assert.equal(options.stream, true)
+                        assert.deepEqual(options.prebuiltHistory, history)
+                        assert.deepEqual(options.transientContextMessages, backgrounds)
+                        return {
+                            contents: [{ type: 'text', text: '正式回复' }],
+                            usage,
+                            model: 'upstream',
+                            toolCallLogs: [{ name: 'fixture-tool' }]
+                        }
+                    },
+                    async *streamMessage() {
+                        yield { type: 'text', text: '测试回复' }
+                        yield { type: 'usage', usage }
+                    }
+                }
+            },
+            [channel]
+        )
+        assert.equal(result.response.contents[0].text, '正式回复')
+        assert.deepEqual(result.usage, usage)
+        assert.equal(result.reportedModel, 'upstream')
+        assert.deepEqual(result.toolCallLogs, [{ name: 'fixture-tool' }])
+    })
+
+    test('锁定渠道的流式测试保留真实用量，并只返回可见文本', async () => {
+        const channel = makeChannel('test-stream', { models: ['fixture'] })
+        const upstreamUsage = { ...usage, model: 'upstream' }
+        const result = await runDelegate(
+            {
+                source: 'batch-test',
+                lockChannel: true,
+                initialModel: 'fixture',
+                initialChannel: channel,
+                requestOptions: { stream: true },
+                initialClient: {
+                    options: { keyIndex: 0 },
+                    async *streamMessage() {
+                        yield '测试'
+                        yield { type: 'reasoning', text: '推理' }
+                        yield { type: 'text', text: '回复' }
+                        yield { type: 'usage', usage: upstreamUsage }
+                    }
+                }
+            },
+            [channel]
+        )
+        assert.deepEqual(result.usage, upstreamUsage)
+        assert.equal(result.reportedModel, 'upstream')
+        assert.equal(result.response.contents[0].text, '测试回复')
+    })
+})
