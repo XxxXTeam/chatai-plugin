@@ -82,3 +82,27 @@ test('normal chat records the existing OpenAI terminal usage without changing it
         ['chat', 11000, 12, 9000, false, true]
     )
 })
+
+for (const [label, details, expected] of [
+    ['NewAPI cache_write_tokens', { cache_write_tokens: 7723 }, 7723],
+    ['existing normalized counter takes precedence', { cache_write_tokens: 7723, cache_creation_tokens: 100 }, 100],
+    ['malformed cache write count is ignored', { cache_write_tokens: { toString: null, valueOf: null } }, 0]
+]) {
+    test(`BYM OpenAI stream: ${label}`, async () => {
+        const f = fixture(true)
+        f.state.chatUsage = {
+            prompt_tokens: 7726,
+            completion_tokens: 4,
+            prompt_tokens_details: details
+        }
+        const replies = []
+        assert.equal(await f.runBym(groupEvent(), text => replies.push(text)), true)
+        assert.deepEqual(replies, ['hello world'])
+        assert.equal(f.usageRecords.length, 1)
+        const r = f.usageRecords[0]
+        assert.deepEqual(
+            [r.inputTokens, r.outputTokens, r.cacheWriteTokens, r.cacheWriteCount, r.isEstimated, r.stream],
+            [7726, 4, expected, expected > 0 ? 1 : 0, false, true]
+        )
+    })
+}

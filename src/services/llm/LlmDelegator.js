@@ -155,6 +155,11 @@ function readChatStreamUsage(usage) {
     for (const key of ['cacheReadTokens', 'cacheWriteTokens', 'cacheReadCount', 'cacheWriteCount', 'reasoningTokens']) {
         if (isCount(usage[key])) counts[key] = usage[key]
     }
+    // NewAPI forwards this alternate field in the Chat Completions usage event.
+    const cacheWriteTokens = usage.prompt_tokens_details?.cache_write_tokens
+    if (!counts.cacheWriteTokens && isCount(cacheWriteTokens)) {
+        counts.cacheWriteTokens = cacheWriteTokens
+    }
     return counts
 }
 
