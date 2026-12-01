@@ -667,17 +667,15 @@ test('real delegate source gate excludes locked test sources', () => {
     assert.equal(isRealDelegateSuccessSource({ source: 'batch-test', lockChannel: true, testMode: false }), false)
 })
 
-test('streaming batch JSON route preserves repeated model executions and the response total', async t => {
+test('batch JSON route preserves repeated model executions and the response total', async t => {
     const fixture = channelRouteFixture(t)
     const request = await serve(t, fixture.router, '/api/channels')
     const response = await request('/batch-test', {
         channelId: 'chan-a',
         models: ['m1', 'm1', 'm2'],
         healthRunId: 'h-mj-ffff0000-5',
-        concurrency: 3,
-        stream: true
+        concurrency: 3
     })
-    assert.deepEqual(fixture.statsCalls.map(call => call.stream), [true, true, true])
     assert.equal(response.status, 200)
     assert.equal(response.body.data.total, 3)
     assert.deepEqual(

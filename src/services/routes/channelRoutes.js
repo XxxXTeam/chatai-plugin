@@ -597,8 +597,7 @@ async function runBatchTest(req, res) {
                     thinkingVendorControl: thinkingOptions.thinkingVendorControl,
                     ...(thinkingOptions.reasoningBudgetTokens !== undefined
                         ? { reasoningBudgetTokens: thinkingOptions.reasoningBudgetTokens }
-                        : {}),
-                    ...(stream ? { stream: true } : {})
+                        : {})
                 },
                 event: null,
                 source: 'channel-batch-test',
