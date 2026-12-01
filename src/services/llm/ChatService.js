@@ -94,7 +94,7 @@ export class ChatService {
      * @param {string} [options.prefixPersona] - 前缀人格（独立于普通人设）
      * @param {boolean} [options.disableTools=false] - 禁用工具调用
      * @param {boolean} [options.skipPersona=false] - 跳过人设获取（用于总结等场景）
-     * @returns {Promise<{response: Array, usage: Object, debugInfo?: Object}>} 响应结果
+     * @returns {Promise<{response: Array, usage: Object, stream: boolean, debugInfo?: Object}>} 响应结果
      * @throws {Error} 当 userId 未提供或模型未配置时抛出错误
      */
     async sendMessage(options) {
@@ -1220,6 +1220,7 @@ export class ChatService {
                     resolveThinkingOptions,
                     resolveToolChoiceForChannel,
                     onClientBuilt: attachIntermediateCallback,
+                    recordChatStreamUsage: source === 'chat' || isBym,
                     event,
                     source
                 })
@@ -1534,6 +1535,7 @@ export class ChatService {
             conversationId,
             response: finalResponse || [],
             usage: finalUsage || {},
+            stream: Boolean(useStreaming),
             model: upstreamReportedModel || llmModel,
             requestedModel: llmModel,
             toolCallLogs: allToolLogs,

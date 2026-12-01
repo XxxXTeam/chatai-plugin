@@ -142,6 +142,22 @@ function isUsableResponse(response) {
     return Boolean(response?.contents?.length > 0 || response?.toolCallLogs?.length > 0)
 }
 
+/** Only project normalized counters from the existing OpenAI usage event. */
+function readChatStreamUsage(usage) {
+    if (!usage || typeof usage !== 'object') return null
+    const { prompt_tokens, completion_tokens } = usage
+    const isCount = value => Number.isSafeInteger(value) && value >= 0
+    if (!isCount(prompt_tokens) || !isCount(completion_tokens)) return null
+    const totalTokens = prompt_tokens + completion_tokens
+    if (!isCount(totalTokens)) return null
+
+    const counts = { prompt_tokens, completion_tokens, totalTokens }
+    for (const key of ['cacheReadTokens', 'cacheWriteTokens', 'cacheReadCount', 'cacheWriteCount', 'reasoningTokens']) {
+        if (isCount(usage[key])) counts[key] = usage[key]
+    }
+    return counts
+}
+
 /**
  * 判断响应是否含非空文本。
  *
@@ -194,6 +210,7 @@ export async function delegateRequest(params) {
         resolveChannelForModel = null,
         onClientBuilt = null,
         modelTestObserver = null,
+        recordChatStreamUsage = false,
         clientFactory = null,
         event = null,
         source = 'delegate',
@@ -544,11 +561,17 @@ export async function delegateRequest(params) {
                 if (useStream) {
                     const streamHistory = Array.isArray(userMessage) ? userMessage : [userMessage]
                     const stream = await currentClient.streamMessage(streamHistory, finalOptions)
+                    const captureUsage = recordChatStreamUsage && !lockChannel && currentClient.name === 'openai'
                     let streamText = ''
+                    let streamUsage = {}
                     for await (const chunk of stream) {
                         if (typeof chunk === 'string') {
                             streamText += chunk
                         } else if (chunk && typeof chunk === 'object') {
+                            if (captureUsage && chunk.type === 'usage') {
+                                streamUsage = readChatStreamUsage(chunk.usage) || streamUsage
+                                continue
+                            }
                             const piece = chunk.text ?? chunk.content ?? chunk.delta?.content ?? ''
                             if (typeof piece === 'string') streamText += piece
                         }
@@ -556,7 +579,7 @@ export async function delegateRequest(params) {
                     result = {
                         contents: [{ type: 'text', text: streamText }],
                         model: finalOptions.model,
-                        usage: {}
+                        usage: streamUsage
                     }
                 } else {
                     result = await currentClient.sendMessage(userMessage, finalOptions)

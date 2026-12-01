@@ -2,10 +2,15 @@
 // Provider, config, filesystem/DB writes, timers and external services are isolated.
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import path from 'node:path'
 import vm from 'node:vm'
 import crypto from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { fileURLToPath } from 'node:url'
+import OpenAI from 'openai'
 import { buildGroupAttention } from '../../src/services/llm/GroupAttention.js'
+import { projectLogError } from '../../src/services/stats/LogMetadata.js'
+import { ProactiveChatService } from '../../src/services/group/ProactiveChatService.js'
 
 const root = new URL('../../', import.meta.url)
 const quiet = { debug() {}, info() {}, warn() {}, error() {}, mark() {}, level: 'info' }
@@ -18,6 +23,7 @@ export function createBymFixture({
     settings: overrides = {},
     history = [],
     channel: channelOverrides = {},
+    managed = true,
     tools = []
 } = {}) {
     const safety = { blockedImports: 0, memoryAccessUpdates: 0 }
@@ -62,6 +68,8 @@ export function createBymFixture({
         knowledge: 'STATIC_KNOWLEDGE',
         systemPrompt: 'STATIC_PERSONA TAG_DEFINITION',
         provider: null,
+        chatUsage: { prompt_tokens: 10, completion_tokens: 1 },
+        chatError: null,
         logFailure: false,
         bodyOverride: null
     }
@@ -74,8 +82,9 @@ export function createBymFixture({
         finalOptions = [],
         logs = [],
         resolverStates = []
+    const usageRecords = []
     const logService = {
-        apiError: failIO,
+        apiError: noop,
         write(...args) {
             if (state.logFailure) throw new Error('Sensitive logger failure must not escape')
             logs.push(structuredClone(args))
@@ -143,7 +152,24 @@ export function createBymFixture({
         }
     }
     class FakeSDK {
-        constructor() {
+        constructor(options) {
+            if (state.sseFrames) {
+                return new OpenAI({
+                    ...options,
+                    fetch: async (url, init) => {
+                        assert.equal(new URL(url).hostname, 'offline.invalid')
+                        const payload = JSON.parse(init.body)
+                        assert.equal(payload.stream, true)
+                        wires.push(payload)
+                        const body = state.sseFrames
+                            .map(frame => `${frame.type ? `event: ${frame.type}\n` : ''}data: ${JSON.stringify(frame)}\n\n`)
+                            .join('')
+                        return new Response(body + 'data: [DONE]\n\n', {
+                            headers: { 'content-type': 'text/event-stream' }
+                        })
+                    }
+                })
+            }
             this.responses = {
                 create: async payload => {
                     wires.push(structuredClone(payload))
@@ -159,11 +185,20 @@ export function createBymFixture({
                 completions: {
                     create: async payload => {
                         wires.push(structuredClone(payload))
+                        if (payload.stream) {
+                            return (async function* () {
+                                yield { choices: [{ delta: { content: 'hello ' } }] }
+                                if (state.chatError) throw state.chatError
+                                yield { choices: [{ delta: { content: 'world' }, finish_reason: 'stop' }] }
+                                if (state.chatUsage) yield { choices: [], usage: state.chatUsage }
+                            })()
+                        }
+                        if (state.chatError) throw state.chatError
                         return {
                             id: 'chat-fixture',
                             model: 'fixture-model',
                             choices: [{ message: { role: 'assistant', content: 'OK' } }],
-                            usage: { prompt_tokens: 10, completion_tokens: 1 }
+                            usage: state.chatUsage
                         }
                     }
                 }
@@ -180,6 +215,7 @@ export function createBymFixture({
             ...traceHelper,
             OpenAI: FakeSDK,
             chatLogger: quiet,
+            projectLogError,
             logService,
             proxyService: { getChannelProxyAgent: () => null },
             requestTemplateService: {
@@ -227,15 +263,7 @@ export function createBymFixture({
         options: { apiInterface: 'responses', imageConfig: { transferMode: 'url' }, ready: async () => {} },
         context: { setOptions: noop, setHistoryMessages: noop, setClient: noop }
     })
-    const wiredClient = {
-        options: realClient.options,
-        tools: [],
-        setOnMessageWithToolCall: noop,
-        async sendMessage(message, options) {
-            finalOptions.push(structuredClone(options))
-            return realClient.sendMessage(message, options)
-        }
-    }
+
     const { ContextManager, buildGroupEnvironmentPrompt } = load(
         'src/services/llm/ContextManager.js',
         ['ContextManager', 'buildGroupEnvironmentPrompt'],
@@ -300,30 +328,41 @@ export function createBymFixture({
         advanced: { llm: {}, streaming: {} },
         ...channelOverrides
     }
+    // Preserve the adapter identity but expose only sendMessage on the Responses path.
+    const wiredClient = Object.create(realClient)
+    wiredClient.sendMessage = (message, options) => {
+        finalOptions.push(structuredClone(options))
+        return realClient.sendMessage(message, options)
+    }
+    wiredClient.setOnMessageWithToolCall = noop
+    wiredClient.streamMessage = channel.apiInterface === 'chat' ? realClient.streamMessage.bind(realClient) : undefined
     const channelManager = {
         channels: new Map([[channel.id, channel]]),
         init: async () => {},
-        getBestChannel: () => channel,
+        getBestChannel: () => (managed ? channel : null),
+        getAvailableChannels: () => [],
         getChannelKey: () => ({ key: 'fixture-key', keyIndex: 0 }),
         getActualModel: () => ({ actualModel: 'fixture-model', mapped: false }),
         startRequest: noop,
         endRequest: noop,
         reportUsage: noop,
         reportSuccess: noop,
+        reportError: noop,
         resetChannelError: noop
     }
     const LlmService = {
         getModel: () => 'fixture-model',
+        getChatClient: async () => wiredClient,
         createClient: async options => {
             Object.assign(realClient.options, options)
             realClient.tools = options.preSelectedTools || []
-            wiredClient.tools = realClient.tools
             return wiredClient
         }
     }
     const { delegateRequest } = load('src/services/llm/LlmDelegator.js', ['delegateRequest'], {
         chatLogger: quiet,
         config,
+        OpenAIClient,
         channelManager,
         LlmService,
         PromptCacheService,
@@ -334,6 +373,7 @@ export function createBymFixture({
     })
     const scope = {
         init: async () => {},
+        getGroupSettings: async () => ({}),
         checkUsageLimit: async () => ({ allowed: true }),
         isGlobalModelForbidden: async () => false,
         getGroupChannelConfig: async () => null,
@@ -364,6 +404,26 @@ export function createBymFixture({
         checkAutoEnd: async () => ({ shouldEnd: false })
     }
     const preset = { id: 'default', tools: { enableBuiltinTools: true } }
+    const statsFile = 'src/services/stats/StatsService.js'
+    const { statsService } = load(
+        statsFile,
+        ['statsService'],
+        {
+            chatLogger: quiet,
+            fs: { existsSync: () => false },
+            path,
+            fileURLToPath,
+            moduleUrl: new URL(statsFile, root).href,
+            telemetryService: { recordUsage: noop },
+            usageStats: {
+                record: async row => usageRecords.push(structuredClone(row)),
+                estimateMessagesTokens: () => 7,
+                estimateTokens: () => 3
+            }
+        },
+        source => source.replace('import.meta.url', 'moduleUrl')
+    )
+    statsService.markDirty = noop // No filesystem flush; retain recordApiCall and its normalization.
     const { chatService } = load(
         'src/services/llm/ChatService.js',
         ['chatService'],
@@ -415,7 +475,7 @@ export function createBymFixture({
             buildPersonalTagContext: () => state.tag,
             parsePersonalTagChanges: text => ({ text, changes: [] }),
             enforceMaxCharacters: noop,
-            statsService: { recordApiCall: async () => {} },
+            statsService,
             global: { chatAiSkillsLoader: { getSkillDocumentInstructions: () => state.skill } },
             __testImport: async name => {
                 if (name === '../../core/cache/RedisClient.js') {
@@ -439,6 +499,7 @@ export function createBymFixture({
         settings,
         channel,
         wires,
+        usageRecords,
         saves,
         reads,
         selectedReads,
@@ -446,6 +507,16 @@ export function createBymFixture({
         clears,
         clearHistory: (...args) => chatService.clearHistory(...args),
         chatService,
+        wiredClient,
+        sendUnmanaged(stream) {
+            return delegateRequest({
+                initialClient: wiredClient,
+                initialModel: 'fixture-model',
+                userMessage: { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+                requestOptions: { model: 'fixture-model', stream, disableHistoryRead: true, disableHistorySave: true },
+                testMode: true
+            })
+        },
         finalOptions,
         logs,
         resolverStates,
@@ -454,6 +525,36 @@ export function createBymFixture({
         safety,
         response,
         logService,
+        async runBym(e, reply) {
+            const { bym } = load(
+                'apps/bym.js',
+                ['bym'],
+                {
+                    config,
+                    plugin: class {},
+                    ProactiveChatService,
+                    StandardBotApi: { fromContext: () => ({}) },
+                    ensureScopeManager: async () => scope,
+                    isSelfMessage: () => false,
+                    isMessageProcessed: () => false,
+                    markMessageProcessed: noop,
+                    checkTriggerAccess: () => true,
+                    cleanCQCode: value => value,
+                    buildEventTextWithAt: value => value.msg,
+                    renderSegmentsToText: segments => segments.map(part => part.text).join(''),
+                    emojiThiefService: { tryTrigger: noop },
+                    statsService,
+                    setTimeout: callback => callback(),
+                    __testImport: async name => {
+                        if (name === '../src/services/llm/LlmService.js') return { LlmService }
+                        assert.equal(name, '../src/services/llm/ChatService.js')
+                        return { chatService }
+                    }
+                },
+                source => source.replaceAll(/await import\(('[^']+')\)/g, 'await __testImport($1)')
+            )
+            return Object.assign(new bym(), { e, reply }).bym()
+        },
         async send(extras = {}) {
             return chatService.sendMessage({
                 userId: 'fixture-user',
