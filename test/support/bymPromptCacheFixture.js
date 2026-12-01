@@ -162,7 +162,10 @@ export function createBymFixture({
                         assert.equal(payload.stream, true)
                         wires.push(payload)
                         const body = state.sseFrames
-                            .map(frame => `${frame.type ? `event: ${frame.type}\n` : ''}data: ${JSON.stringify(frame)}\n\n`)
+                            .map(
+                                frame =>
+                                    `${frame.type ? `event: ${frame.type}\n` : ''}data: ${JSON.stringify(frame)}\n\n`
+                            )
                             .join('')
                         return new Response(body + 'data: [DONE]\n\n', {
                             headers: { 'content-type': 'text/event-stream' }

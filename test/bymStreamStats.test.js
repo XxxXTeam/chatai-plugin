@@ -74,11 +74,24 @@ test('normal chat records the existing OpenAI terminal usage without changing it
     const f = fixture(true)
     f.state.chatUsage = usage
     const result = await f.send({ skipStats: false })
-    assert.equal(result.response.filter(c => c.type === 'text').map(c => c.text).join(''), 'hello world')
+    assert.equal(
+        result.response
+            .filter(c => c.type === 'text')
+            .map(c => c.text)
+            .join(''),
+        'hello world'
+    )
     assert.equal(f.usageRecords.length, 1)
     const record = f.usageRecords[0]
     assert.deepEqual(
-        [record.source, record.inputTokens, record.outputTokens, record.cacheReadTokens, record.isEstimated, record.stream],
+        [
+            record.source,
+            record.inputTokens,
+            record.outputTokens,
+            record.cacheReadTokens,
+            record.isEstimated,
+            record.stream
+        ],
         ['chat', 11000, 12, 9000, false, true]
     )
 })
