@@ -1239,7 +1239,7 @@ export class ChatService {
                     resolveChannelPrompt,
                     resolveThinkingOptions,
                     resolveToolChoiceForChannel,
-                    onClientBuilt: attachIntermediateCallback,
+                    onClientBuilt: (_channel, builtClient) => attachIntermediateCallback(builtClient),
                     recordChatStreamUsage: source === 'chat' || isBym,
                     event,
                     source,
@@ -1376,12 +1376,17 @@ export class ChatService {
                 // 工具调用详情
                 debugInfo.toolCalls = allToolLogs.map((log, idx) => ({
                     index: idx + 1,
-                    name: log.name,
-                    args: log.args,
-                    resultPreview:
-                        typeof log.result === 'string'
-                            ? log.result.substring(0, 300) + (log.result.length > 300 ? '...' : '')
-                            : JSON.stringify(log.result).substring(0, 300),
+                    // 群聊只保留状态和耗时；名称也可能包含模型回显的任意字符串。
+                    ...(groupId || event?.isGroup || event?.group_id
+                        ? {}
+                        : {
+                              name: log.name,
+                              args: log.args,
+                              resultPreview:
+                                  typeof log.result === 'string'
+                                      ? log.result.substring(0, 300) + (log.result.length > 300 ? '...' : '')
+                                      : JSON.stringify(log.result)?.substring(0, 300)
+                          }),
                     duration: log.duration,
                     success: !log.isError
                 }))

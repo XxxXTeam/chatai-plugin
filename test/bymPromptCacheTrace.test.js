@@ -142,3 +142,14 @@ test('logger failure never changes a BYM response or prevents provider transport
     assert.ok(JSON.stringify(result).includes('OK'))
     assert.equal(f.wires.length, 1)
 })
+
+test('BYM mode with tools and the default source retains the simplified stream', async () => {
+    const f = createBymFixture({
+        channel: { apiInterface: 'chat' },
+        probeSimplifiedStream: true,
+        tools: [{ name: 'get_fixture_echo', description: 'Test tool', parameters: { type: 'object' } }]
+    })
+    const result = await f.send({ mode: 'bym', stream: true })
+    assert.equal(result.response[0].text, 'BYM simplified stream')
+    assert.equal(f.finalOptions.length, 0, 'the client never enters sendMessage')
+})

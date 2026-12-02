@@ -41,8 +41,7 @@ const stubs = {
     '../src/services/llm/ContextManager.js': 'export const contextManager = { getConversationId: id => id }',
     '../src/services/tools/ToolApprovalService.js':
         'export const toolApprovalService = { resolveApproval: () => ({}) }',
-    '../src/services/preset/PresetManager.js': 'export const presetManager = {}',
-    '../src/services/ErrorNotifier.js': 'export const errorNotifier = { notify: error => { throw error } }'
+    '../src/services/preset/PresetManager.js': 'export const presetManager = {}'
 }
 const loader = `
     let stubs
@@ -88,6 +87,7 @@ globalThis.chatAppFixture = {
 
 const { Chat } = await import('../apps/chat.js')
 const { StandardBotApi } = await import('../src/core/platform/index.js')
+const { default: config } = await import('../config/config.js')
 
 test('Chat keeps hash filtering scoped to effective prefixes and reserves management commands', async () => {
     const chat = new Chat()
@@ -139,3 +139,98 @@ test('Chat falls back to text only when the platform reports a failed forward', 
         }
     }
 })
+
+const providerEcho = 'fixture-tool-response-marker'
+const stackEcho = 'fixture-error-stack-marker'
+
+for (const isGroup of [true, false]) {
+    test(`tool call debug forwarding retains only safe metadata in ${isGroup ? 'groups' : 'private chat'}`, async t => {
+        const chat = new Chat()
+        chat.e = { group_id: isGroup ? 'fixture-debug-group' : undefined, user_id: 'fixture-debug-user' }
+        const forward = t.mock.method(StandardBotApi.prototype, 'sendForward', async () => ({ success: true }))
+        const toolCalls = [
+            { name: providerEcho, args: { text: 'fixture-raw-args' }, resultPreview: 'fixture-result', success: false },
+            { name: 'fixture-known-tool', duration: 17, success: true }
+        ]
+        await chat.sendDebugInfo({ toolCalls }, [])
+        assert.equal(forward.mock.callCount(), 1)
+        const sent = JSON.stringify(forward.mock.calls[0].arguments[0].nodes)
+        for (const marker of [providerEcho, 'fixture-raw-args', 'fixture-result']) {
+            assert.equal(sent.includes(marker), !isGroup)
+        }
+        assert.match(sent, /duration/)
+        assert.match(sent, /success/)
+    })
+}
+
+function failedChat(t, { isGroup, includeDetail = true }) {
+    const error = Object.assign(new Error(`400 upstream rejected tool result: ${providerEcho}`), { status: 400 })
+    error.stack += `\n${stackEcho}`
+    globalThis.chatAppFixture.sendMessage = () => {
+        throw error
+    }
+    const get = config.get.bind(config)
+    t.mock.method(config, 'get', key => {
+        if (key === 'errorNotify') {
+            return {
+                enabled: true,
+                includeDetail,
+                cooldown: -1,
+                targets: [
+                    { type: 'group', id: 'fixture-ops-group' },
+                    { type: 'user', id: 'fixture-operator' },
+                    { type: 'master' }
+                ]
+            }
+        }
+        if (key === 'admin.masterQQ') return ['fixture-admin']
+        return get(key)
+    })
+    const group = t.mock.method(StandardBotApi.prototype, 'sendGroup', async () => {})
+    const privateSend = t.mock.method(StandardBotApi.prototype, 'sendPrivate', async () => {})
+    let resolveForward
+    const forward = new Promise(resolve => {
+        resolveForward = resolve
+    })
+    t.mock.method(StandardBotApi.prototype, 'sendForward', async payload => resolveForward(payload))
+    const chat = new Chat()
+    chat.e = { isGroup, group_id: isGroup ? 'fixture-chat-group' : undefined, user_id: 'fixture-user', msg: 'fixture' }
+    chat.reply = t.mock.fn()
+    return { chat, forward, group, privateSend }
+}
+
+for (const isGroup of [true, false]) {
+    test(`failed ${isGroup ? 'group' : 'private'} chat renders error diagnostics with the correct visibility`, async t => {
+        const { chat, forward } = failedChat(t, { isGroup })
+        assert.equal(await chat.processChat('fixture debug'), true)
+        const payload = await forward
+        assert.equal(payload.groupId, chat.e.group_id)
+        assert.equal(payload.userId, isGroup ? null : chat.e.user_id)
+        const contents = JSON.stringify(payload.nodes)
+        assert.match(contents, /错误信息/)
+        assert.equal(contents.includes(providerEcho), !isGroup)
+        assert.equal(contents.includes(stackEcho), !isGroup)
+    })
+}
+
+for (const includeDetail of [true, false]) {
+    test(`failed chat notifies groups without detail and operators according to config (${includeDetail})`, async t => {
+        const { chat, group, privateSend } = failedChat(t, { isGroup: !includeDetail, includeDetail })
+        assert.equal(await chat.processChat('fixture'), true)
+        assert.equal(chat.reply.mock.callCount(), 0)
+        const [[groupId, publicMessage]] = group.mock.calls.map(call => call.arguments)
+        assert.equal(groupId, 'fixture-ops-group')
+        assert.match(publicMessage, /API 错误通知/)
+        assert.doesNotMatch(publicMessage, /详情:|fixture-tool-response-marker|fixture-error-stack-marker/)
+        const privateMessages = privateSend.mock.calls.map(call => call.arguments)
+        assert.deepEqual(
+            privateMessages.map(([id]) => id),
+            ['fixture-operator', 'fixture-admin']
+        )
+        for (const [, privateMessage] of privateMessages) {
+            assert.match(privateMessage, /API 错误通知/)
+            assert.equal(privateMessage.includes(providerEcho), includeDetail)
+            assert.ok(!privateMessage.includes(stackEcho))
+        }
+    })
+}
