@@ -1028,7 +1028,9 @@ export class McpClient {
             this.eventSource.onmessage = event => {
                 try {
                     const message = JSON.parse(event.data)
-                    logger.debug(`[MCP] SSE message:`, event.data.substring(0, 200))
+                    const pending = this.pendingRequests.get(message?.id)
+                    // 无对应请求的迟到响应和通知也可能携带私密工具结果。
+                    if (pending && !pending.sensitive) logger.debug(`[MCP] SSE message:`, event.data.substring(0, 200))
                     this.handleMessage(message)
                 } catch {
                     // 可能不是 JSON
@@ -1367,7 +1369,7 @@ export class McpClient {
                 method,
                 params
             }
-            return await this.sendSSERequest(request, timeout)
+            return await this.sendSSERequest(request, timeout, options)
         }
 
         // stdio/npm/npx 类型
@@ -1509,7 +1511,7 @@ export class McpClient {
         throw lastError || new Error('SSE notification failed')
     }
 
-    async sendSSERequest(request, timeout = this.timeouts.request) {
+    async sendSSERequest(request, timeout = this.timeouts.request, { sensitive = false } = {}) {
         const { headers: configHeaders = {} } = this.config
         const messageUrls = this.getSSEMessageUrlCandidates()
         const messageUrl = messageUrls[0]
@@ -1539,6 +1541,7 @@ export class McpClient {
 
             this.pendingRequests.set(request.id, {
                 method: request.method,
+                sensitive,
                 // 挂起请求的底层控制器：断开时逐个 abort，绝不悬空等待
                 controller,
                 resolve: result => {
@@ -2287,9 +2290,12 @@ export class McpClient {
         if ((this.type === 'http' || this.type === 'streamable-http') && this.httpEra === 'modern') {
             const schema = this.toolSchemas.get(name)
             const parameterHeaders = schema ? extractMcpParameterHeaders(schema, params.arguments) : {}
-            return await this.request('tools/call', params, this.timeouts.request, { parameterHeaders })
+            return await this.request('tools/call', params, this.timeouts.request, {
+                parameterHeaders,
+                sensitive: options.sensitive
+            })
         }
-        return await this.request('tools/call', params)
+        return await this.request('tools/call', params, this.timeouts.request, { sensitive: options.sensitive })
     }
 
     async listResources() {

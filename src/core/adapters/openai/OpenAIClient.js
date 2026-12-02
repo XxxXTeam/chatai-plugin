@@ -198,7 +198,7 @@ async function loadResponsesWSClass() {
  * @param {Array} messages - OpenAI 格式的消息数组
  * @returns {Array} 清理后的消息数组
  */
-function validateAndCleanMessages(messages) {
+function validateAndCleanMessages(messages, sensitive = false) {
     if (!messages || !Array.isArray(messages)) return messages
 
     const normalizedMessages = messages.map(message => {
@@ -231,9 +231,10 @@ function validateAndCleanMessages(messages) {
                     delete assistantMsg.tool_calls
                 }
                 if (originalCount !== (assistantMsg.tool_calls?.length || 0)) {
-                    logger.debug(
-                        `[消息验证] 修复不完整的 tool_calls: ${originalCount} -> ${assistantMsg.tool_calls?.length || 0}, 未匹配ID: [${Array.from(validToolCallIds).join(', ')}], 已匹配ID: [${Array.from(matchedToolCallIds).join(', ')}]`
-                    )
+                    if (!sensitive)
+                        logger.debug(
+                            `[消息验证] 修复不完整的 tool_calls: ${originalCount} -> ${assistantMsg.tool_calls?.length || 0}, 未匹配ID: [${Array.from(validToolCallIds).join(', ')}], 已匹配ID: [${Array.from(matchedToolCallIds).join(', ')}]`
+                        )
                 }
             }
         }
@@ -262,9 +263,10 @@ function validateAndCleanMessages(messages) {
                 for (const tc of toolCallsArr) {
                     if (tc.id) validToolCallIds.add(tc.id)
                 }
-                logger.debug(
-                    `[消息验证] assistant消息有tool_calls: ${toolCallsArr.length}个, IDs: [${toolCallsArr.map(tc => tc.id).join(', ')}]`
-                )
+                if (!sensitive)
+                    logger.debug(
+                        `[消息验证] assistant消息有tool_calls: ${toolCallsArr.length}个, IDs: [${toolCallsArr.map(tc => tc.id).join(', ')}]`
+                    )
             }
         } else if (msg.role === 'tool') {
             if (lastAssistantIndex >= 0 && validToolCallIds.has(msg.tool_call_id)) {
@@ -276,9 +278,10 @@ function validateAndCleanMessages(messages) {
                     matchedToolCallIds.clear()
                 }
             } else {
-                logger.debug(
-                    `[消息验证] tool消息未匹配: tool_call_id=${msg.tool_call_id}, lastAssistantIndex=${lastAssistantIndex}, validIds=[${Array.from(validToolCallIds).join(', ')}]`
-                )
+                if (!sensitive)
+                    logger.debug(
+                        `[消息验证] tool消息未匹配: tool_call_id=${msg.tool_call_id}, lastAssistantIndex=${lastAssistantIndex}, validIds=[${Array.from(validToolCallIds).join(', ')}]`
+                    )
                 pendingToolMessages.push(msg)
             }
         } else {
@@ -299,9 +302,10 @@ function validateAndCleanMessages(messages) {
     // 处理末尾残留的孤立 tool 消息
     if (pendingToolMessages.length > 0) {
         const orphanedIds = pendingToolMessages.map(m => m.tool_call_id || 'no_id').join(', ')
-        logger.debug(
-            `[消息验证] 丢弃末尾 ${pendingToolMessages.length} 个孤立的 tool 消息, IDs: [${orphanedIds}], lastAssistantIndex: ${lastAssistantIndex}`
-        )
+        if (!sensitive)
+            logger.debug(
+                `[消息验证] 丢弃末尾 ${pendingToolMessages.length} 个孤立的 tool 消息, IDs: [${orphanedIds}], lastAssistantIndex: ${lastAssistantIndex}`
+            )
     }
 
     return cleaned
@@ -1503,6 +1507,7 @@ export class OpenAIClient extends AbstractClient {
     }
 
     async _sendMessage(histories, apiKey, options) {
+        const sensitive = Array.isArray(options.historyUserContent)
         // 获取渠道代理配置
         const channelProxy = proxyService.getChannelProxyAgent(this.baseUrl)
 
@@ -1561,6 +1566,7 @@ export class OpenAIClient extends AbstractClient {
         }
 
         const clientOptions = this.buildOpenAIClientOptions(apiKey, mergedHeaders, channelProxy)
+        if (sensitive) clientOptions.logLevel = 'off'
         const client = new OpenAI(clientOptions)
 
         const messages = []
@@ -1606,7 +1612,7 @@ export class OpenAIClient extends AbstractClient {
         }
 
         // 验证消息历史，移除孤立的 tool 消息（修复 400 错误）
-        const validatedMessages = validateAndCleanMessages(messages)
+        const validatedMessages = validateAndCleanMessages(messages, sensitive)
         if (validatedMessages.length !== messages.length) {
             logger.debug(`[OpenAI适配器] 消息验证: ${messages.length} -> ${validatedMessages.length}`)
         }
@@ -1727,7 +1733,7 @@ export class OpenAIClient extends AbstractClient {
         if (requestPayload.tools?.length > 0) {
             requestPayload.tools.map(t => t.function?.name).filter(Boolean)
         }
-        if (logger.level === 'debug') {
+        if (!sensitive && logger.level === 'debug') {
             const sanitizedMessages = this.sanitizeMessagesForLog(requestPayload.messages)
             logger.debug('[OpenAI适配器] 实际Messages内容:', JSON.stringify(sanitizedMessages, null, 2))
         }
@@ -1878,9 +1884,10 @@ export class OpenAIClient extends AbstractClient {
                     chatCompletion.usage = attachUsageModel(chatCompletion.usage, responseModel)
                 }
 
-                logger.debug(
-                    `[OpenAI适配器] Stream响应: finish=${finishReason}, tools=${toolCalls.length}, content=${finalContent.length}字符`
-                )
+                if (!sensitive)
+                    logger.debug(
+                        `[OpenAI适配器] Stream响应: finish=${finishReason}, tools=${toolCalls.length}, content=${finalContent.length}字符`
+                    )
             } else if (!useResponsesApi) {
                 chatCompletion = response
 
@@ -1888,24 +1895,24 @@ export class OpenAIClient extends AbstractClient {
                 const firstChoice = chatCompletion.choices?.[0]
                 const toolCallCount = firstChoice?.message?.tool_calls?.length || 0
                 const hasContent = !!firstChoice?.message?.content
-                logger.debug(
-                    `[OpenAI适配器] 响应: finish=${firstChoice?.finish_reason}, tools=${toolCallCount}, hasContent=${hasContent}`
-                )
+                if (!sensitive)
+                    logger.debug(
+                        `[OpenAI适配器] 响应: finish=${firstChoice?.finish_reason}, tools=${toolCallCount}, hasContent=${hasContent}`
+                    )
 
                 // debug级别打印完整tool_calls
-                if (toolCallCount > 0) {
+                if (!sensitive && toolCallCount > 0) {
                     const toolNames = firstChoice.message.tool_calls.map(t => t.function?.name).join(', ')
                     logger.debug(`[OpenAI适配器] tool_calls: ${toolNames}`)
                 }
             }
         } catch (error) {
-            logger.error('[OpenAI适配器] API错误详情:', projectLogError(error))
+            const errorMetadata = projectLogError(error)
+            logger.error('[OpenAI适配器] API错误详情:', errorMetadata)
 
             // 保存错误日志到文件
-            logService.apiError('OpenAI', model, error, {
-                baseUrl: this.baseUrl,
-                messages: messages,
-                tools: requestPayload.tools,
+            logService.apiError('OpenAI', model, sensitive ? errorMetadata : error, {
+                ...(!sensitive && { baseUrl: this.baseUrl, messages, tools: requestPayload.tools }),
                 stream: useStream,
                 temperature: requestPayload.temperature,
                 maxTokens: requestPayload.max_tokens || requestPayload.max_completion_tokens
@@ -1951,17 +1958,16 @@ export class OpenAIClient extends AbstractClient {
 
         const id = crypto.randomUUID()
         const toChaiteConverter = getIntoChaiteConverter('openai')
+        const convertMessage = ({ message }) => toChaiteConverter(message, { suppressToolArgumentWarnings: sensitive })
 
         let contents = chatCompletion.choices
-            .map(ch => ch.message)
-            .map(toChaiteConverter)
+            .map(convertMessage)
             .filter(ch => ch.content && ch.content.length > 0)
             .map(ch => ch.content)
             .reduce((a, b) => [...a, ...b], [])
 
         let toolCalls = chatCompletion.choices
-            .map(ch => ch.message)
-            .map(toChaiteConverter)
+            .map(convertMessage)
             .filter(ch => ch.toolCalls)
             .map(ch => ch.toolCalls)
             .reduce((a, b) => [...a, ...b], [])
@@ -1976,7 +1982,7 @@ export class OpenAIClient extends AbstractClient {
                     textItem.text.includes('"name"') ||
                     textItem.text.includes('"tool_calls"'))
             ) {
-                const { cleanText, toolCalls: parsedToolCalls } = parseXmlToolCalls(textItem.text)
+                const { cleanText, toolCalls: parsedToolCalls } = parseXmlToolCalls(textItem.text, sensitive)
                 if (parsedToolCalls.length > 0) {
                     textItem.text = cleanText
                     toolCalls = [...toolCalls, ...parsedToolCalls]
@@ -2016,6 +2022,7 @@ export class OpenAIClient extends AbstractClient {
      * @returns {Promise<AsyncGenerator<string, void, unknown>>}
      */
     async streamMessage(histories, options) {
+        const sensitive = Array.isArray(options?.historyUserContent)
         const apiKey = await import('../../utils/helpers.js').then(m => m.getKey(this.apiKey, this.multipleKeyStrategy))
         const channelProxy = proxyService.getChannelProxyAgent(this.baseUrl)
         const clientOptions = this.buildOpenAIClientOptions(
@@ -2029,6 +2036,7 @@ export class OpenAIClient extends AbstractClient {
             channelProxy,
             this.getOpenAIResponsePath()
         )
+        if (sensitive) clientOptions.logLevel = 'off'
         const client = new OpenAI(clientOptions)
 
         const messages = []
@@ -2082,7 +2090,7 @@ export class OpenAIClient extends AbstractClient {
         }
 
         // 验证消息历史，移除孤立的 tool 消息（修复 400 错误）
-        const validatedMessages = validateAndCleanMessages(messages)
+        const validatedMessages = validateAndCleanMessages(messages, sensitive)
         if (validatedMessages.length !== messages.length) {
             logger.debug(`[OpenAI适配器] 消息验证: ${messages.length} -> ${validatedMessages.length}`)
         }
@@ -2294,7 +2302,7 @@ export class OpenAIClient extends AbstractClient {
                 }
 
                 // 日志：检测到 finish_reason
-                if (finishReason) {
+                if (!sensitive && finishReason) {
                     logger.debug(`[OpenAI适配器] Stream finish_reason: ${finishReason}`)
                 }
             }
@@ -2309,13 +2317,14 @@ export class OpenAIClient extends AbstractClient {
                 }
                 const responseToolCalls = responseMessage.tool_calls || []
                 if (responseToolCalls.length > 0) {
-                    logger.debug(
-                        `[OpenAI适配器] Responses流式检测到 ${responseToolCalls.length} 个工具调用:`,
-                        responseToolCalls
-                            .map(t => t.function?.name)
-                            .filter(Boolean)
-                            .join(', ')
-                    )
+                    if (!sensitive)
+                        logger.debug(
+                            `[OpenAI适配器] Responses流式检测到 ${responseToolCalls.length} 个工具调用:`,
+                            responseToolCalls
+                                .map(t => t.function?.name)
+                                .filter(Boolean)
+                                .join(', ')
+                        )
                     yield { type: 'tool_calls', toolCalls: responseToolCalls }
                 }
                 if (responseMessage.reasoning_content) {
@@ -2324,9 +2333,10 @@ export class OpenAIClient extends AbstractClient {
                 if (chatCompletion.usage && Object.keys(chatCompletion.usage).length > 0) {
                     yield { type: 'usage', usage: attachUsageModel(chatCompletion.usage, chatCompletion.model) }
                 }
-                logger.debug(
-                    `[OpenAI适配器] Responses Stream完成: content=${responsesState.content.length}字符, toolCalls=${responseToolCalls.length}, usage=${JSON.stringify(chatCompletion.usage)}`
-                )
+                if (!sensitive)
+                    logger.debug(
+                        `[OpenAI适配器] Responses Stream完成: content=${responsesState.content.length}字符, toolCalls=${responseToolCalls.length}, usage=${JSON.stringify(chatCompletion.usage)}`
+                    )
                 return
             }
 
@@ -2336,10 +2346,11 @@ export class OpenAIClient extends AbstractClient {
                     Array.from(toolCallsMap.values()).filter(tc => tc.id && tc.function.name)
                 )
                 if (toolCalls.length > 0) {
-                    logger.debug(
-                        `[OpenAI适配器] 流式检测到 ${toolCalls.length} 个工具调用:`,
-                        toolCalls.map(t => t.function.name).join(', ')
-                    )
+                    if (!sensitive)
+                        logger.debug(
+                            `[OpenAI适配器] 流式检测到 ${toolCalls.length} 个工具调用:`,
+                            toolCalls.map(t => t.function.name).join(', ')
+                        )
                     yield { type: 'tool_calls', toolCalls }
                 } else {
                     logger.warn('[OpenAI适配器] 流式响应包含不完整工具调用，已忽略')
@@ -2354,9 +2365,10 @@ export class OpenAIClient extends AbstractClient {
 
             // 检查 allContent 中是否有 <think> 标签需要剥离
             if (allContent) {
-                logger.debug(
-                    `[OpenAI适配器] 检查<think>标签, allContent长度: ${allContent.length}, 前100字符: ${allContent.substring(0, 100)}`
-                )
+                if (!sensitive)
+                    logger.debug(
+                        `[OpenAI适配器] 检查<think>标签, allContent长度: ${allContent.length}, 前100字符: ${allContent.substring(0, 100)}`
+                    )
 
                 // 检查 <think> 标签（支持多种格式）
                 // 使用更宽松的正则：匹配 <think>...</think>
@@ -2384,7 +2396,7 @@ export class OpenAIClient extends AbstractClient {
                     }
                     if (restContent) {
                         // 检查剩余内容是否有 XML 工具调用
-                        const { cleanText, toolCalls: xmlToolCalls } = parseXmlToolCalls(restContent)
+                        const { cleanText, toolCalls: xmlToolCalls } = parseXmlToolCalls(restContent, sensitive)
                         if (xmlToolCalls.length > 0) {
                             logger.debug(`[OpenAI适配器] 解析到 ${xmlToolCalls.length} 个XML工具调用`)
                             yield { type: 'tool_calls', toolCalls: xmlToolCalls }
@@ -2407,7 +2419,7 @@ export class OpenAIClient extends AbstractClient {
                             yield { type: 'reasoning', text: thinkContent }
                         }
                         if (restContent) {
-                            const { cleanText, toolCalls: xmlToolCalls } = parseXmlToolCalls(restContent)
+                            const { cleanText, toolCalls: xmlToolCalls } = parseXmlToolCalls(restContent, sensitive)
                             if (xmlToolCalls.length > 0) {
                                 yield { type: 'tool_calls', toolCalls: xmlToolCalls }
                             }
@@ -2422,7 +2434,7 @@ export class OpenAIClient extends AbstractClient {
                     }
                 } else {
                     // 没有<think>标签，检查 XML 工具调用后输出
-                    const { cleanText, toolCalls: xmlToolCalls } = parseXmlToolCalls(allContent)
+                    const { cleanText, toolCalls: xmlToolCalls } = parseXmlToolCalls(allContent, sensitive)
                     if (xmlToolCalls.length > 0) {
                         logger.debug(`[OpenAI适配器] 解析到 ${xmlToolCalls.length} 个XML工具调用`)
                         yield { type: 'tool_calls', toolCalls: xmlToolCalls }
@@ -2439,9 +2451,10 @@ export class OpenAIClient extends AbstractClient {
             }
 
             // 日志：流式结束
-            logger.debug(
-                `[OpenAI适配器] Stream完成: content=${allContent.length}字符, toolCalls=${hasToolCalls}, usage=${JSON.stringify(finalUsage)}`
-            )
+            if (!sensitive)
+                logger.debug(
+                    `[OpenAI适配器] Stream完成: content=${allContent.length}字符, toolCalls=${hasToolCalls}, usage=${JSON.stringify(finalUsage)}`
+                )
         }
 
         return generator()

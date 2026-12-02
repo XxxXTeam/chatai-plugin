@@ -1,6 +1,7 @@
 import { createRequire } from 'module'
 import { fetchWithLimit } from '../mcp/tools/helpers.js'
 import { StandardBotApi } from '../core/platform/StandardBotApi.js'
+import { detectImageMagicBytes } from '../core/utils/imageMagic.js'
 import { getCachedMessage } from '../services/storage/MessageCache.js'
 
 const require = createRequire(import.meta.url)
@@ -1270,6 +1271,34 @@ async function parseReplyMessage(e, options) {
     return { text, contents, quoteInfo: null }
 }
 
+const BYM_FORWARD_TIMEOUT_MS = 8000
+const bymForwardIo = new WeakMap()
+
+function canStartForwardIo(io) {
+    return !io || (!io.signal.aborted && performance.now() < io.deadline)
+}
+
+// 被动 BYM 的转发图片只走受限网络抓取或内联，不读取转发节点声明的本地路径。
+async function readBudgetedForwardImage(url, budget, io) {
+    if (typeof url !== 'string' || budget.remainingImages <= 0) return null
+    let image
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+        if (!canStartForwardIo(io)) return null
+        budget.remainingImages--
+        image = (await fetchImage(url, { quiet: true, signal: io.signal }))?.base64
+    } else if (url.startsWith('base64://')) {
+        budget.remainingImages--
+        image = url.slice('base64://'.length)
+        if (image.length > Math.floor(MESSAGE_IMAGE_MAX_BYTES / 3) * 4 || !/^[a-z0-9+/]+={0,2}$/i.test(image)) {
+            return null
+        }
+    }
+    if (!image) return null
+    // 只解码 12 字节文件头；HTTP 200 的错误页不能当图交给模型。
+    const mimeType = detectImageMagicBytes(Buffer.from(image.slice(0, 16), 'base64'))
+    return mimeType ? { type: 'image', image, mimeType, source: 'forward' } : null
+}
+
 /**
  * 解析转发消息
  * 支持多平台: icqq, NapCat(NC), TRSS 等
@@ -1277,18 +1306,33 @@ async function parseReplyMessage(e, options) {
  * @param {Object} e - 事件对象
  * @param {Object} forwardElement - 转发消息元素
  * @param {number} depth - 递归深度（防止无限递归）
+ * @param {{remainingForwards: number, remainingImages: number}} [budget] - BYM 当前事件共享的解析预算
  */
-async function parseForwardMessage(e, forwardElement, depth = 0) {
+export async function parseForwardMessage(e, forwardElement, depth = 0, budget) {
     const contents = []
     let text = ''
     let forwardInfo = null
-    const parseLog = [] // 解析日志
+    const parseLog = budget ? null : [] // BYM 不为被动触发写转发解析日志
+
+    let io
+    if (budget) {
+        if (budget.remainingForwards <= 0) return { text: '[转发消息]', contents, forwardInfo }
+        budget.remainingForwards--
+        io = bymForwardIo.get(budget)
+        if (!io) {
+            io = {
+                deadline: performance.now() + BYM_FORWARD_TIMEOUT_MS,
+                signal: AbortSignal.timeout(BYM_FORWARD_TIMEOUT_MS)
+            }
+            bymForwardIo.set(budget, io)
+        }
+    }
     const api = createMessageBotApi(e)
 
     // 防止无限递归，最多5层嵌套
     const MAX_DEPTH = 50
     if (depth >= MAX_DEPTH) {
-        parseLog.push(`[Forward] 达到最大深度 ${MAX_DEPTH}，停止解析`)
+        parseLog?.push(`[Forward] 达到最大深度 ${MAX_DEPTH}，停止解析`)
         return { text: '[嵌套转发消息，层级过深]', contents: [], forwardInfo: null }
     }
 
@@ -1296,48 +1340,57 @@ async function parseForwardMessage(e, forwardElement, depth = 0) {
         // 尝试获取转发消息内容 - 支持多种方式
         let forwardMessages = null
         let parseMethod = ''
+        // BYM 将空内联数组视为缺失，继续寻找正文或按 ID 回查。
+        const isInlineArray = value => Array.isArray(value) && (!budget || value.length > 0)
+        const inlineNode = budget && forwardElement.type === 'node' ? getSegmentData(forwardElement) : null
         if (forwardElement.data) {
-            parseLog.push(`[Forward] data keys: ${Object.keys(forwardElement.data || {}).join(', ')}`)
+            parseLog?.push(`[Forward] data keys: ${Object.keys(forwardElement.data || {}).join(', ')}`)
             // NapCat 文档: content 应该在 [收] 时直接包含
             if (forwardElement.data.content) {
-                parseLog.push(`[Forward] data.content 存在, 长度: ${forwardElement.data.content?.length || 0}`)
+                parseLog?.push(`[Forward] data.content 存在, 长度: ${forwardElement.data.content?.length || 0}`)
             }
         }
         if (
             (forwardElement.type === 'forward' || forwardElement.type === 'node') &&
-            Array.isArray(forwardElement.data)
+            isInlineArray(forwardElement.data)
         ) {
             forwardMessages = forwardElement.data
             parseMethod = 'qqbot_node_data'
-        } else if (Array.isArray(forwardElement.data?.nodes)) {
+        } else if (isInlineArray(inlineNode?.content) && (inlineNode.uin || inlineNode.user_id || inlineNode.name)) {
+            forwardMessages = [forwardElement]
+            parseMethod = 'inline_node'
+        } else if (isInlineArray(forwardElement.data?.nodes)) {
             forwardMessages = forwardElement.data.nodes
             parseMethod = 'data_nodes'
-        } else if (Array.isArray(forwardElement.nodes)) {
+        } else if (isInlineArray(forwardElement.nodes)) {
             forwardMessages = forwardElement.nodes
             parseMethod = 'direct_nodes'
-        } else if (forwardElement.data?.content && Array.isArray(forwardElement.data.content)) {
+        } else if (isInlineArray(forwardElement.data?.content)) {
             forwardMessages = forwardElement.data.content
             parseMethod = 'data_content'
-        } else if (forwardElement.content && Array.isArray(forwardElement.content)) {
+        } else if (isInlineArray(forwardElement.content)) {
             forwardMessages = forwardElement.content
             parseMethod = 'direct_content'
-        } else if (forwardElement.message && Array.isArray(forwardElement.message)) {
+        } else if (isInlineArray(forwardElement.message)) {
             forwardMessages = forwardElement.message
             parseMethod = 'message_array'
-        } else if (forwardElement.data?.message && Array.isArray(forwardElement.data.message)) {
+        } else if (isInlineArray(forwardElement.data?.message)) {
             forwardMessages = forwardElement.data.message
             parseMethod = 'data_message'
         }
         const fwdId = forwardElement.id || forwardElement.data?.id || forwardElement.resid || forwardElement.data?.resid
-        if (!forwardMessages && fwdId) {
+        if (!forwardMessages && fwdId && canStartForwardIo(io)) {
             try {
-                forwardMessages = await api.getForwardMessage(fwdId, { groupId: e.group_id })
+                forwardMessages = await api.getForwardMessage(fwdId, {
+                    groupId: e.group_id,
+                    ...(io && { signal: io.signal })
+                })
                 parseMethod = 'standard_api'
             } catch (err) {
-                parseLog.push(`[Forward] 标准转发查询失败: ${err.message}`)
+                parseLog?.push(`[Forward] 标准转发查询失败: ${err.message}`)
             }
         }
-        if (!forwardMessages && e.source?.message) {
+        if (!budget && !forwardMessages && e.source?.message) {
             const sourceMsg = e.source.message
             if (Array.isArray(sourceMsg)) {
                 const fwdSeg = sourceMsg.find(s => s.type === 'forward' || s.type === 'node')
@@ -1380,6 +1433,7 @@ async function parseForwardMessage(e, forwardElement, depth = 0) {
                     msgData.sender?.card ||
                     msg.nickname ||
                     msg.nick ||
+                    (budget && msg.type === 'node' && msgData.name) ||
                     `用户${userId || i}`
                 const time = msgData.time || msg.time || 0
 
@@ -1397,7 +1451,7 @@ async function parseForwardMessage(e, forwardElement, depth = 0) {
                     }
                 }
 
-                parseLog.push(
+                parseLog?.push(
                     `[Forward] 消息 ${i}: user=${userId}, nick=${nickname}, content_len=${messageContent.length}`
                 )
 
@@ -1426,7 +1480,10 @@ async function parseForwardMessage(e, forwardElement, depth = 0) {
                         // 不能静默丢弃：模型需要知道这里原本有一张图
                         let imageText = `[图片${imgUrl ? '' : '(无URL)'}]`
                         msgInfo.content.push({ type: 'image', url: imgUrl })
-                        if (imgUrl) {
+                        if (budget) {
+                            const image = await readBudgetedForwardImage(imgUrl, budget, io)
+                            if (image) contents.push(image)
+                        } else if (imgUrl) {
                             try {
                                 if (imgUrl.startsWith('http')) {
                                     // QQ图片需要预先下载（需要特殊referer）
@@ -1500,7 +1557,10 @@ async function parseForwardMessage(e, forwardElement, depth = 0) {
                         const bfaceUrl = getBfaceUrl(bfaceFile)
                         forwardTexts.push(`${nickname}: [原创表情${bfaceName ? ':' + bfaceName : ''}]`)
                         msgInfo.content.push({ type: 'bface', file: bfaceFile, name: bfaceName, url: bfaceUrl })
-                        if (bfaceUrl) {
+                        if (budget) {
+                            const image = await readBudgetedForwardImage(bfaceUrl, budget, io)
+                            if (image) contents.push(image)
+                        } else if (bfaceUrl) {
                             contents.push({
                                 type: 'image_url',
                                 image_url: { url: bfaceUrl },
@@ -1515,7 +1575,7 @@ async function parseForwardMessage(e, forwardElement, depth = 0) {
                     } else if (valType === 'forward' || valType === 'node') {
                         // 递归处理嵌套转发消息
                         try {
-                            const nestedResult = await parseForwardMessage(e, val, depth + 1)
+                            const nestedResult = await parseForwardMessage(e, val, depth + 1, budget)
                             if (nestedResult.text) {
                                 forwardTexts.push(`${nickname}: ${nestedResult.text}`)
                             } else {
@@ -1545,7 +1605,12 @@ async function parseForwardMessage(e, forwardElement, depth = 0) {
                                 const resid = jsonData.meta?.detail?.resid
                                 if (resid) {
                                     // 递归解析嵌套转发
-                                    const nestedResult = await parseForwardMessage(e, { id: resid, resid }, depth + 1)
+                                    const nestedResult = await parseForwardMessage(
+                                        e,
+                                        { id: resid, resid },
+                                        depth + 1,
+                                        budget
+                                    )
                                     if (nestedResult.text) {
                                         forwardTexts.push(`${nickname}: ${nestedResult.text}`)
                                     } else {
@@ -1597,7 +1662,7 @@ async function parseForwardMessage(e, forwardElement, depth = 0) {
                 text = `[转发消息内容 共${forwardMessages.length}条]\n${forwardTexts.join('\n')}\n[转发消息结束]\n`
             } else {
                 text = `[转发消息 共${forwardMessages.length}条，内容解析为空]\n`
-                parseLog.push(`[Forward] 警告: 转发消息内容解析为空`)
+                parseLog?.push(`[Forward] 警告: 转发消息内容解析为空`)
             }
 
             // 构建转发信息对象
@@ -1609,16 +1674,16 @@ async function parseForwardMessage(e, forwardElement, depth = 0) {
             }
         } else {
             text = '[转发消息]'
-            parseLog.push(`[Forward] 未能获取转发消息内容`)
+            parseLog?.push(`[Forward] 未能获取转发消息内容`)
         }
     } catch (err) {
-        parseLog.push(`[Forward] 解析失败: ${err.message}`)
-        logger.warn('[MessageParser] 解析转发消息失败:', err.message)
+        parseLog?.push(`[Forward] 解析失败: ${err.message}`)
+        if (!budget) logger.warn('[MessageParser] 解析转发消息失败:', err.message)
         text = '[转发消息]'
     }
 
     // 输出解析日志
-    if (parseLog.length > 0) {
+    if (parseLog?.length > 0) {
         logger.info('[MessageParser]', parseLog.join('\n'))
     }
 
@@ -1689,13 +1754,14 @@ async function fetchImage(url, options = {}) {
         const { response, buffer } = await fetchWithLimit(
             url,
             {
+                signal: options.signal,
                 headers: {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
                     ...(referer && { Referer: referer })
                 }
             },
             {
-                timeoutMs: MESSAGE_IMAGE_TIMEOUT_MS,
+                timeoutMs: options.timeoutMs ?? MESSAGE_IMAGE_TIMEOUT_MS,
                 maxBytes: MESSAGE_IMAGE_MAX_BYTES,
                 label: '消息图片'
             }
@@ -1707,7 +1773,7 @@ async function fetchImage(url, options = {}) {
             mimeType: response.headers.get('content-type') || 'image/jpeg'
         }
     } catch (err) {
-        logger.warn(`[MessageParser] 获取图片失败: ${url}`, err.message)
+        if (!options.quiet) logger.warn(`[MessageParser] 获取图片失败: ${url}`, err.message)
         return null
     }
 }
@@ -1778,13 +1844,14 @@ function cleanCQCode(text) {
  * @param {boolean} [options.skipBotAt=false] 是否跳过 @机器人 自身
  * @param {string|number|null} [options.botId] 机器人 QQ（skipBotAt 时必填）
  * @param {Function} [options.resolveName] (qq) => 名字，解析失败返回空字符串
+ * @param {Map<number, string>} [options.forwardTextByIndex] 当前事件已解析的转发段正文
  * @returns {string}
  */
 export function renderSegmentsToText(message, options = {}) {
-    const { skipBotAt = false, botId = null, resolveName = null } = options
+    const { skipBotAt = false, botId = null, resolveName = null, forwardTextByIndex } = options
     if (!Array.isArray(message)) return ''
     const parts = []
-    for (const val of message) {
+    for (const [index, val] of message.entries()) {
         if (!val) continue
         const segData = getSegmentData(val)
         const segType = val.type || segData._type || ''
@@ -1833,7 +1900,7 @@ export function renderSegmentsToText(message, options = {}) {
             }
             case 'forward':
             case 'node': {
-                parts.push('[转发消息]')
+                parts.push(forwardTextByIndex?.get(index) || '[转发消息]')
                 break
             }
             case 'reply':

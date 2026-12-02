@@ -414,15 +414,23 @@ export const StandardMessagingMethods = {
      * 获取合并转发内容并统一为消息数组。
      * @param {string} id - 转发资源 ID
      * @param {Object} [options] - 查询目标
+     * @param {AbortSignal} [options.signal] - 只允许使用能取消单次请求的适配器
      * @returns {Promise<Array>} 转发消息数组
      */
     async getForwardMessage(id, options = {}) {
+        const { signal } = options
+        signal?.throwIfAborted()
+        // 旧适配器可能忽略 signal；不要发出无法取消（甚至会断开共享连接）的请求。
+        if (signal && this.bot?.adapter?.supportsForwardAbort !== true) {
+            throw new UnsupportedBotApiError('abortable getForwardMsg')
+        }
         const { groupId: targetGroupId, userId: targetUserId } = resolveStandardTarget(this.event, options, false)
         if (isProvided(targetGroupId) || isProvided(targetUserId)) {
             try {
                 const target = isProvided(targetGroupId) ? this.group(targetGroupId) : this.friend(targetUserId)
                 if (typeof target?.getForwardMsg === 'function') {
-                    const result = this.assertReadResult(await target.getForwardMsg(id), 'target.getForwardMsg')
+                    const reply = signal ? await target.getForwardMsg(id, { signal }) : await target.getForwardMsg(id)
+                    const result = this.assertReadResult(reply, 'target.getForwardMsg')
                     if (result === null) throw new UnsupportedBotApiError('target.getForwardMsg')
                     const data = result?.data || result
                     return Array.isArray(data) ? data : data?.messages || data?.message || []
@@ -431,6 +439,7 @@ export const StandardMessagingMethods = {
                 if (error?.code !== 'UNSUPPORTED_BOT_API') throw error
             }
         }
+        if (signal) throw new UnsupportedBotApiError('abortable getForwardMsg')
         const result = await this.callAction('get_forward_msg', { id }, { strict: true })
         const data = result?.data || result
         return Array.isArray(data) ? data : data?.messages || data?.message || []

@@ -7,10 +7,15 @@ import vm from 'node:vm'
 import crypto from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { fileURLToPath } from 'node:url'
+import { inspect } from 'node:util'
 import OpenAI from 'openai'
-import { buildGroupAttention } from '../../src/services/llm/GroupAttention.js'
-import { projectLogError } from '../../src/services/stats/LogMetadata.js'
+import { StandardBotApi } from '../../src/core/platform/StandardBotApi.js'
+import { detectImageMagicBytes } from '../../src/core/utils/imageMagic.js'
 import { ProactiveChatService } from '../../src/services/group/ProactiveChatService.js'
+import { buildGroupAttention } from '../../src/services/llm/GroupAttention.js'
+import { normalizeInlineImageContent } from '../../src/services/llm/InlineImageDataUrl.js'
+import { projectLogError } from '../../src/services/stats/LogMetadata.js'
+import { normalizeToolExecutionResult, sanitizeToolResultForLog } from '../../src/core/utils/toolResult.js'
 
 const root = new URL('../../', import.meta.url)
 const quiet = { debug() {}, info() {}, warn() {}, error() {}, mark() {}, level: 'info' }
@@ -28,7 +33,10 @@ export function createBymFixture({
     providerFetch,
     alternativeChannels = [],
     directStream = false,
-    probeSimplifiedStream = false
+    probeSimplifiedStream = false,
+    readPersistedHistory = false,
+    debugLogging = false,
+    record = noop
 } = {}) {
     const safety = { blockedImports: 0, memoryAccessUpdates: 0 }
     function load(file, names, bindings = {}, transform = value => value) {
@@ -75,7 +83,9 @@ export function createBymFixture({
         chatUsage: { prompt_tokens: 10, completion_tokens: 1 },
         chatError: null,
         logFailure: false,
-        bodyOverride: null
+        bodyOverride: null,
+        presetPrompts: {},
+        fetchForwardImage: failIO
     }
     const wires = [],
         saves = [],
@@ -86,10 +96,40 @@ export function createBymFixture({
         finalOptions = [],
         apiStats = [],
         logs = [],
-        resolverStates = []
+        resolverStates = [],
+        apiErrorStatuses = [],
+        imageFetches = [],
+        parserLogs = [],
+        diagnostics = [],
+        reports = [],
+        toolRecords = [],
+        toolLogs = []
     const usageRecords = []
+    const logger = debugLogging
+        ? Object.fromEntries([
+              ...['debug', 'info', 'warn', 'error', 'mark'].map(level => [
+                  level,
+                  (...args) => diagnostics.push(inspect(args, { depth: null }))
+              ]),
+              ['level', 'debug']
+          ])
+        : quiet
+    const testStatsService = {
+        recordApiCall(value) {
+            apiStats.push(structuredClone(value))
+        },
+        recordToolCallFull(value) {
+            toolRecords.push(structuredClone(value))
+            record('tool', value)
+        }
+    }
     const logService = {
-        apiError: noop,
+        apiError: (_adapter, _model, error, request) => {
+            // JSON fixtures may intentionally return a provider error. Do not write out its request.
+            if (!state.jsonReply) failIO()
+            apiErrorStatuses.push(error.status)
+            if (debugLogging) diagnostics.push(inspect([error, request], { depth: null }))
+        },
         write(...args) {
             if (state.logFailure) throw new Error('Sensitive logger failure must not escape')
             logs.push(structuredClone(args))
@@ -123,8 +163,9 @@ export function createBymFixture({
         'registerFromChaiteToolConverter',
         'getFromChaiteToolConverter'
     ])
-    load('src/core/adapters/openai/converter.js', [], { ...converters, ...tooling })
+    load('src/core/adapters/openai/converter.js', [], { ...converters, ...tooling, console: logger })
     const { SendMessageOption } = load('src/core/types/adapter.js', ['SendMessageOption'])
+    const asyncLocalStorage = new AsyncLocalStorage()
     const abstract = load(
         'src/core/adapters/AbstractClient.js',
         [
@@ -138,10 +179,21 @@ export function createBymFixture({
             ...tooling,
             config,
             SendMessageOption,
-            asyncLocalStorage: new AsyncLocalStorage(),
+            asyncLocalStorage,
             getKey: async () => 'fixture-key',
-            logService
-        }
+            logService,
+            logger,
+            chatLogger: logger,
+            detectImageMagicBytes,
+            normalizeToolExecutionResult,
+            sanitizeToolResultForLog,
+            testStats: testStatsService,
+            toolApprovalService: {
+                preflight: async calls => ({ approvedToolCalls: calls, blockedResults: [] })
+            }
+        },
+        source =>
+            source.replace("await import('../../services/stats/StatsService.js')", '({ statsService: testStats })')
     )
     const traceFile = 'src/services/llm/BymPromptCacheTrace.js'
     // An absent helper is a no-op only during RED; integration assertions must fail, not module loading.
@@ -159,16 +211,21 @@ export function createBymFixture({
     }
     class FakeSDK {
         constructor(options) {
-            if (state.sseFrames || providerFetch) {
+            if (state.sseFrames || providerFetch || state.jsonReply) {
                 return new OpenAI({
                     ...options,
-                    maxRetries: 0,
+                    ...(debugLogging && { logLevel: options.logLevel ?? 'debug', logger }),
+                    maxRetries: 0, // Count plugin retries, not retries hidden inside the SDK.
                     fetch: async (url, init) => {
                         const parsedUrl = new URL(url)
                         const payload = JSON.parse(init.body)
                         wires.push(payload)
                         if (providerFetch) return providerFetch(parsedUrl, payload)
                         assert.equal(parsedUrl.hostname, 'offline.invalid')
+                        if (state.jsonReply) {
+                            const reply = await state.jsonReply(payload, wires.length, parsedUrl.pathname)
+                            return reply instanceof Response ? reply : Response.json(reply)
+                        }
                         assert.equal(payload.stream, true)
                         const body = state.sseFrames
                             .map(
@@ -226,7 +283,7 @@ export function createBymFixture({
             ...converters,
             ...traceHelper,
             OpenAI: FakeSDK,
-            chatLogger: quiet,
+            chatLogger: logger,
             projectLogError,
             logService,
             projectLogError: error => ({ message: error.message }),
@@ -250,6 +307,7 @@ export function createBymFixture({
             saveMessage: (conversationId, value) => {
                 saves.push({ message: structuredClone(value), conversationId })
                 state.persisted.push(structuredClone(value))
+                record('history', value)
             },
             deleteConversation: failIO
         }
@@ -271,15 +329,29 @@ export function createBymFixture({
         baseUrl: 'http://offline.invalid/v1',
         endpoints: {},
         apiKey: 'fixture-key',
-        logger: quiet,
+        logger,
         historyManager,
         options: { apiInterface: 'responses', imageConfig: { transferMode: 'url' }, ready: async () => {} },
-        context: { setOptions: noop, setHistoryMessages: noop, setClient: noop }
+        context: {
+            setOptions(options) {
+                this.options = options
+            },
+            getOptions() {
+                return this.options
+            },
+            setHistoryMessages(messages) {
+                this.history = messages
+            },
+            getHistoryMessages() {
+                return this.history
+            },
+            setClient: noop
+        }
     })
     const { ContextManager, buildGroupEnvironmentPrompt } = load(
         'src/services/llm/ContextManager.js',
         ['ContextManager', 'buildGroupEnvironmentPrompt'],
-        { chatLogger: quiet, config }
+        { chatLogger: quiet, config, historyManager }
     )
     const { resolveChannelSystemPrompt } = load('src/services/llm/SystemPromptConfig.js', [
         'resolveChannelSystemPrompt'
@@ -370,6 +442,7 @@ export function createBymFixture({
                       candidate => candidate.id !== excludeChannelId && candidate.models.includes(model)
                   )
                 : [],
+        getNextAvailableKey: () => null,
         getChannelKey: () => ({ key: 'fixture-key', keyIndex: 0 }),
         getCurrentBaseUrl: () => undefined,
         getActualModel: (_channelId, model) => ({ actualModel: model, mapped: false }),
@@ -377,11 +450,12 @@ export function createBymFixture({
         endRequest: noop,
         reportUsage: noop,
         reportSuccess: noop,
-        reportError: noop,
+        reportError: (_channelId, data) => reports.push(structuredClone(data)),
         resetChannelError: noop
     }
     const LlmService = {
         getModel: () => 'fixture-model',
+        getSystemPrompt: id => state.presetPrompts[id],
         getChatClient: async () => wiredClient,
         createClient: async options => {
             Object.assign(realClient.options, options)
@@ -389,18 +463,22 @@ export function createBymFixture({
             return wiredClient
         }
     }
+    const retryPolicy = load(
+        'src/services/llm/BackoffPolicy.js',
+        ['classifyRetryError', 'expectRetryable', 'pickChannelRetryPolicy'],
+        { chatLogger: quiet }
+    )
     const { delegateRequest } = load('src/services/llm/LlmDelegator.js', ['delegateRequest'], {
-        chatLogger: quiet,
+        chatLogger: logger,
+        projectLogError,
         normalizeToolChoice: tooling.normalizeToolChoice,
         config,
         OpenAIClient,
         channelManager,
         LlmService,
         PromptCacheService,
-        computeDelay: () => 0,
-        classifyRetryError: () => ({ type: 'fatal' }),
-        expectRetryable: () => false,
-        pickChannelRetryPolicy: () => ({})
+        ...retryPolicy,
+        computeDelay: () => 0
     })
     const scope = {
         init: async () => {},
@@ -421,6 +499,7 @@ export function createBymFixture({
         getConversationId: ContextManager.prototype.getConversationId,
         getContextHistory: async (...args) => {
             selectedReads.push(args)
+            if (readPersistedHistory) return ContextManager.prototype.getContextHistory(...args)
             return structuredClone(state.history).slice(-args[1])
         },
         getIsolationMode: ContextManager.prototype.getIsolationMode,
@@ -464,7 +543,7 @@ export function createBymFixture({
         'src/services/llm/ChatService.js',
         ['chatService'],
         {
-            chatLogger: quiet,
+            chatLogger: logger,
             config,
             contextManager,
             LlmService,
@@ -485,7 +564,10 @@ export function createBymFixture({
             buildGroupEnvironmentPrompt,
             buildGroupAttention,
             AUTO_CLEAN_NOTICE: '',
-            imageService: {},
+            normalizeInlineImageContent,
+            imageService: {
+                prepareImageForApi: async url => ({ url })
+            },
             historyManager,
             presetManager: {
                 init: async () => {},
@@ -512,7 +594,12 @@ export function createBymFixture({
             parsePersonalTagChanges: text => ({ text, changes: [] }),
             enforceMaxCharacters: noop,
             statsService,
-            global: { chatAiSkillsLoader: { getSkillDocumentInstructions: () => state.skill } },
+            global: {
+                chatAiSkillsLoader: {
+                    getSkillDocumentInstructions: input =>
+                        typeof state.skill === 'function' ? state.skill(input) : state.skill
+                }
+            },
             __testImport: async name => {
                 if (name === '../../core/cache/RedisClient.js') {
                     return {
@@ -556,13 +643,123 @@ export function createBymFixture({
         finalOptions,
         apiStats,
         logs,
+        apiErrorStatuses,
+        diagnostics,
+        reports,
+        apiStats,
+        toolRecords,
+        toolLogs,
+        imageFetches,
+        parserLogs,
         resolverStates,
         realClient,
         SendMessageOption,
         safety,
         response,
         logService,
+        enableDirectStream() {
+            wiredClient.streamMessage = realClient.streamMessage.bind(realClient)
+        },
+        useEchoTool(name, handler) {
+            const definition = {
+                name,
+                description: 'Fixture echo',
+                inputSchema: { type: 'object', properties: { value: { type: 'string' } } },
+                serverName: 'builtin',
+                isBuiltin: true
+            }
+            const { BuiltinMcpServer, resolveDangerousTools } = load(
+                'src/mcp/BuiltinMcpServer.js',
+                ['BuiltinMcpServer', 'resolveDangerousTools'],
+                {
+                    chatLogger: logger,
+                    config,
+                    isContextBoundMemoryTool: () => false,
+                    validateParams: () => ({ valid: true }),
+                    testStorage: asyncLocalStorage
+                },
+                source =>
+                    source
+                        .slice(0, source.indexOf('export const builtinMcpServer ='))
+                        .replace(/const __filename = .*\nconst __dirname = .*\n/, '')
+                        .replaceAll("await import('../core/utils/helpers.js')", '({ asyncLocalStorage: testStorage })')
+            )
+            const builtinMcpServer = Object.assign(Object.create(BuiltinMcpServer.prototype), {
+                jsTools: new Map(),
+                getCustomTools: () => [],
+                modularTools: [{ ...definition, handler }],
+                createRequestContext: () => ({}),
+                buildChaiteToolContext: () => ({}),
+                formatResult: value => value
+            })
+            const { McpManager } = load(
+                'src/mcp/McpManager.js',
+                ['McpManager'],
+                {
+                    chatLogger: logger,
+                    config,
+                    builtinMcpServer,
+                    resolveDangerousTools,
+                    getAdapterToolIdentity: tooling.getToolIdentity,
+                    sanitizeToolResultForLog,
+                    isContextBoundMemoryTool: () => false,
+                    testStats: testStatsService
+                },
+                source =>
+                    source
+                        .slice(0, source.indexOf('export const mcpManager ='))
+                        .replace(/const __filename = .*\nconst __dirname = .*\n/, '')
+                        .replace(/^const MCP_SERVERS_FILE = .*\n/m, '')
+                        .replace(/^export \{[\s\S]*?\} from '[^']+'\n/m, '')
+                        .replace("await import('../services/stats/StatsService.js')", '({ statsService: testStats })')
+            )
+            const mcpManager = Object.assign(Object.create(McpManager.prototype), {
+                toolAttemptSequence: 0,
+                getTool: () => definition,
+                withToolSourceMeta: value => value,
+                addToolLog: value => toolLogs.push(value)
+            })
+            const { SkillsAgent } = load('src/services/agent/SkillsAgent.js', ['SkillsAgent'], {
+                chatLogger: logger,
+                mcpManager,
+                getToolIdentity: tooling.getToolIdentity,
+                resolveToolPermission: () => 'user',
+                normalizeToolExecutionResult,
+                isToolResultError: value => value?.isError === true,
+                toolFilterService: { checkToolAccess: () => ({ allowed: true }) }
+            })
+            const agent = Object.assign(new SkillsAgent(), {
+                initialized: true,
+                getVisibleSkills: () => [{ ...definition, source: 'builtin' }],
+                getSkill: () => definition,
+                _getExecutionConfig: () => ({ timeout: 0 })
+            })
+            tools.push(...agent.getExecutableSkills())
+            return agent.executionLog
+        },
         async runBym(e, reply) {
+            state.bymError = undefined
+            const parserFile = 'src/utils/messageParser.js'
+            const parser = load(
+                parserFile,
+                ['cleanCQCode', 'buildEventTextWithAt', 'renderSegmentsToText', 'parseForwardMessage'],
+                {
+                    moduleUrl: new URL(parserFile, root).href,
+                    createRequire: () => failIO,
+                    performance,
+                    AbortSignal,
+                    StandardBotApi,
+                    detectImageMagicBytes,
+                    logger: Object.fromEntries(
+                        ['debug', 'info', 'warn', 'error'].map(level => [level, (...args) => parserLogs.push(args)])
+                    ),
+                    fetchWithLimit: async (...args) => {
+                        imageFetches.push(args[0])
+                        return state.fetchForwardImage(...args)
+                    }
+                },
+                source => source.replace('import.meta.url', 'moduleUrl').replace(/^export \{ cleanCQCode \}$/m, '')
+            )
             const { bym } = load(
                 'apps/bym.js',
                 ['bym'],
@@ -570,15 +767,20 @@ export function createBymFixture({
                     config,
                     plugin: class {},
                     ProactiveChatService,
-                    StandardBotApi: { fromContext: () => ({}) },
+                    StandardBotApi,
+                    logger: {
+                        ...logger,
+                        error: (message, error) => {
+                            logger.error(message, error)
+                            if (message === '[BYM] Error:') state.bymError = error
+                        }
+                    },
                     ensureScopeManager: async () => scope,
                     isSelfMessage: () => false,
                     isMessageProcessed: () => false,
                     markMessageProcessed: noop,
                     checkTriggerAccess: () => true,
-                    cleanCQCode: value => value,
-                    buildEventTextWithAt: value => value.msg,
-                    renderSegmentsToText: segments => segments.map(part => part.text).join(''),
+                    ...parser,
                     emojiThiefService: { tryTrigger: noop },
                     statsService,
                     setTimeout: callback => callback(),

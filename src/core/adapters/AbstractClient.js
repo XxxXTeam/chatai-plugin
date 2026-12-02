@@ -121,7 +121,7 @@ function normalizeToolArguments(args, strict = false) {
  * @param {string} text - 响应文本
  * @returns {{ cleanText: string, toolCalls: Array }} 清理后的文本和解析出的工具调用
  */
-export function parseXmlToolCalls(text) {
+export function parseXmlToolCalls(text, sensitive = false) {
     if (!text || typeof text !== 'string') {
         return { cleanText: text || '', toolCalls: [] }
     }
@@ -160,11 +160,11 @@ export function parseXmlToolCalls(text) {
                             arguments: normalizeToolArguments(funcArgs)
                         }
                     })
-                    logger.debug(`[Tool Parser] 解析到<tools>格式: ${funcName}`)
+                    if (!sensitive) logger.debug(`[Tool Parser] 解析到<tools>格式: ${funcName}`)
                 }
             }
         } catch (parseErr) {
-            logger.warn(`[Tool Parser] <tools>解析失败:`, parseErr.message)
+            if (!sensitive) logger.warn(`[Tool Parser] <tools>解析失败:`, parseErr.message)
         }
     }
     cleanText = cleanText.replace(toolsRegex, '').trim()
@@ -190,7 +190,7 @@ export function parseXmlToolCalls(text) {
                                 arguments: normalizeToolArguments(funcArgs)
                             }
                         })
-                        logger.debug(`[Tool Parser] 解析到<tool_call>JSON格式: ${funcName}`)
+                        if (!sensitive) logger.debug(`[Tool Parser] 解析到<tool_call>JSON格式: ${funcName}`)
                         continue
                     }
                 } catch {}
@@ -222,9 +222,9 @@ export function parseXmlToolCalls(text) {
                 type: 'function',
                 function: { name: toolName, arguments: JSON.stringify(args) }
             })
-            logger.debug(`[Tool Parser] 解析到<tool_call>格式: ${toolName}`)
+            if (!sensitive) logger.debug(`[Tool Parser] 解析到<tool_call>格式: ${toolName}`)
         } catch (parseErr) {
-            logger.warn(`[Tool Parser] <tool_call>解析失败:`, parseErr.message)
+            if (!sensitive) logger.warn(`[Tool Parser] <tool_call>解析失败:`, parseErr.message)
         }
     }
     cleanText = cleanText.replace(toolCallRegex, '').trim()
@@ -244,10 +244,10 @@ export function parseXmlToolCalls(text) {
                         arguments: normalizeToolArguments(funcArgs)
                     }
                 })
-                logger.debug(`[Tool Parser] 解析到<function_call>格式: ${funcName}`)
+                if (!sensitive) logger.debug(`[Tool Parser] 解析到<function_call>格式: ${funcName}`)
             }
         } catch (parseErr) {
-            logger.warn(`[Tool Parser] <function_call>解析失败:`, parseErr.message)
+            if (!sensitive) logger.warn(`[Tool Parser] <function_call>解析失败:`, parseErr.message)
         }
     }
     cleanText = cleanText.replace(funcCallRegex, '').trim()
@@ -278,9 +278,9 @@ export function parseXmlToolCalls(text) {
                 type: 'function',
                 function: { name: funcName, arguments: JSON.stringify(args) }
             })
-            logger.debug(`[Tool Parser] 解析到<invoke>格式: ${funcName}`)
+            if (!sensitive) logger.debug(`[Tool Parser] 解析到<invoke>格式: ${funcName}`)
         } catch (parseErr) {
-            logger.warn(`[Tool Parser] <invoke>解析失败:`, parseErr.message)
+            if (!sensitive) logger.warn(`[Tool Parser] <invoke>解析失败:`, parseErr.message)
         }
     }
     cleanText = cleanText.replace(invokeRegex, '').trim()
@@ -395,7 +395,7 @@ export function parseXmlToolCalls(text) {
                                     arguments: normalizeToolArguments(funcArgs)
                                 }
                             })
-                            logger.debug(`[Tool Parser] 解析到tool_calls格式: ${funcName}`)
+                            if (!sensitive) logger.debug(`[Tool Parser] 解析到tool_calls格式: ${funcName}`)
                         }
                     }
                 } else {
@@ -412,7 +412,7 @@ export function parseXmlToolCalls(text) {
                                     arguments: normalizeToolArguments(funcArgs)
                                 }
                             })
-                            logger.debug(`[Tool Parser] 解析到JSON代码块格式: ${funcName}`)
+                            if (!sensitive) logger.debug(`[Tool Parser] 解析到JSON代码块格式: ${funcName}`)
                         }
                     }
                 }
@@ -485,7 +485,7 @@ export function parseXmlToolCalls(text) {
                                     arguments: normalizeToolArguments(funcArgs)
                                 }
                             })
-                            logger.debug(`[Tool Parser] 解析到裸JSON tool_calls格式: ${funcName}`)
+                            if (!sensitive) logger.debug(`[Tool Parser] 解析到裸JSON tool_calls格式: ${funcName}`)
                         }
                     }
                     // 成功解析到tool_calls结构，清理JSON
@@ -527,7 +527,7 @@ export function parseXmlToolCalls(text) {
                                     }
                                 })
                                 foundTools = true
-                                logger.debug(`[Tool Parser] 解析到纯JSON数组格式: ${funcName}`)
+                                if (!sensitive) logger.debug(`[Tool Parser] 解析到纯JSON数组格式: ${funcName}`)
                             }
                         }
                         if (foundTools) {
@@ -562,7 +562,7 @@ export function parseXmlToolCalls(text) {
                         }
                     })
                     cleanText = cleanText.replace(objStr, '').trim()
-                    logger.debug(`[Tool Parser] 解析到单独工具对象格式: ${funcName}`)
+                    if (!sensitive) logger.debug(`[Tool Parser] 解析到单独工具对象格式: ${funcName}`)
                 }
             } catch {
                 // 解析失败，跳过
@@ -591,7 +591,7 @@ export function parseXmlToolCalls(text) {
                         }
                     })
                     cleanText = cleanText.replace(escapedMatch[0], '').trim()
-                    logger.debug(`[Tool Parser] 解析到转义JSON参数工具: ${funcName}`)
+                    if (!sensitive) logger.debug(`[Tool Parser] 解析到转义JSON参数工具: ${funcName}`)
                 }
             }
         }
@@ -648,7 +648,10 @@ export function parseXmlToolCalls(text) {
                                 arguments: normalizedArgs
                             }
                         })
-                        logger.debug(`[Tool Parser] 提取到工具调用: ${funcName}, 参数长度: ${normalizedArgs.length}`)
+                        if (!sensitive)
+                            logger.debug(
+                                `[Tool Parser] 提取到工具调用: ${funcName}, 参数长度: ${normalizedArgs.length}`
+                            )
                     }
                 }
             }
@@ -677,7 +680,7 @@ export function parseXmlToolCalls(text) {
                             }
                         })
                         cleanText = cleanText.replace(fuzzyMatch[0], '').trim()
-                        logger.debug(`[Tool Parser] 模糊匹配解析到工具: ${funcName}`)
+                        if (!sensitive) logger.debug(`[Tool Parser] 模糊匹配解析到工具: ${funcName}`)
                     }
                 }
             }
@@ -728,7 +731,7 @@ export function parseXmlToolCalls(text) {
                             }
                         })
                         cleanText = cleanText.replace(funcMatch[0], '').trim()
-                        logger.debug(`[Tool Parser] 函数调用格式解析到工具: ${funcName}`)
+                        if (!sensitive) logger.debug(`[Tool Parser] 函数调用格式解析到工具: ${funcName}`)
                     }
                 } catch {}
             }
@@ -745,7 +748,7 @@ export function parseXmlToolCalls(text) {
                     const searchArea = cleanText.substring(hintIdx, Math.min(hintIdx + 500, cleanText.length))
                     const argsMatch = searchArea.match(/"arguments"\s*:\s*(\{[\s\S]*?\}|"[^"]*")/)
                     if (!argsMatch) {
-                        logger.debug(`[Tool Parser] 跳过无参数的工具调用: ${funcName}`)
+                        if (!sensitive) logger.debug(`[Tool Parser] 跳过无参数的工具调用: ${funcName}`)
                         continue
                     }
                     // 尝试规范化参数，无效参数也保留工具调用（让执行时报错）
@@ -759,7 +762,7 @@ export function parseXmlToolCalls(text) {
                                 arguments: normalizedArgs
                             }
                         })
-                        logger.debug(`[Tool Parser] 从损坏JSON恢复工具: ${funcName}`)
+                        if (!sensitive) logger.debug(`[Tool Parser] 从损坏JSON恢复工具: ${funcName}`)
                     }
                 }
             }
@@ -786,7 +789,7 @@ export function parseXmlToolCalls(text) {
         if (pattern.test(cleanText)) {
             const stripped = cleanText.replace(/"[^"]*"/g, '""').replace(/\\"/g, '')
             if (/^[\s\[\]\{\},:"'\\`a-zA-Z0-9_-]*$/.test(stripped) && cleanText.length < 1000) {
-                logger.debug(`[Tool Parser] 清理残留的工具参数片段: ${cleanText.substring(0, 100)}...`)
+                if (!sensitive) logger.debug(`[Tool Parser] 清理残留的工具参数片段: ${cleanText.substring(0, 100)}...`)
                 cleanText = ''
                 break
             }
@@ -818,9 +821,10 @@ export function parseXmlToolCalls(text) {
                 callCounts.set(sig, count + 1)
                 deduped.push(tc)
             } else if (isConsecutiveDupe) {
-                logger.debug(`[Tool Parser] 跳过连续重复调用: ${tc.function.name}`)
+                if (!sensitive) logger.debug(`[Tool Parser] 跳过连续重复调用: ${tc.function.name}`)
             } else {
-                logger.debug(`[Tool Parser] 同一调用超过 ${MAX_SAME_CALL} 次，跳过: ${tc.function.name}`)
+                if (!sensitive)
+                    logger.debug(`[Tool Parser] 同一调用超过 ${MAX_SAME_CALL} 次，跳过: ${tc.function.name}`)
             }
         }
 
@@ -1945,7 +1949,7 @@ export class AbstractClient {
      * @param {UserMessage | undefined} message
      * @param {SendMessageOption | Partial<SendMessageOption>} options
      * @param {{conversationId: string, message: UserMessage}} [requestAnchor] - 仅内部工具递归传递，不写入 options 或历史
-     * @param {HistoryMessage[]} [turnHistory] - 禁用历史读取时使用的同轮消息，仅内部工具递归传递
+     * @param {HistoryMessage[]} [turnHistory] - 同轮内存历史，仅内部工具递归传递
      * @returns {Promise<ModelResponse>}
      */
     async sendMessage(message, options, requestAnchor, turnHistory) {
@@ -1953,6 +1957,8 @@ export class AbstractClient {
         options = SendMessageOption.create(options)
         const hasTransientContext =
             Array.isArray(options.transientContextMessages) && options.transientContextMessages.length > 0
+        // 仅 BYM 展开本轮转发时提供 historyUserContent（未经展开的落盘正文）。
+        const sensitive = Array.isArray(options.historyUserContent)
         // 新消息开始新的请求；锚点只活在这次递归调用栈，不随 options 复用。
         if (message !== undefined) {
             requestAnchor = undefined
@@ -1968,7 +1974,7 @@ export class AbstractClient {
 
             const apiKey = await getKey(this.apiKey, this.multipleKeyStrategy)
             let histories
-            if (options.disableHistoryRead) {
+            if (options.disableHistoryRead || turnHistory) {
                 histories = turnHistory ? structuredClone(turnHistory) : []
             } else if (message !== undefined && Array.isArray(options.prebuiltHistory)) {
                 // 首轮：消费上层已筛选/标注的历史，避免重新读取并绕过配置
@@ -1982,10 +1988,9 @@ export class AbstractClient {
                     options.historyLimit
                 )
             }
-            // 仍按原 parent/limit 读历史；仅在本轮原始提问被裁掉时补回完整快照。
-            // 放在工具历史之前，不在 call/results 中间插入 user，也不重复保存。
+            // 展开转发时，只用首轮已选历史和同轮工具消息，不再读写工具消息的持久化链。
+            if (sensitive && !turnHistory) turnHistory = structuredClone(histories)
             if (
-                hasTransientContext &&
                 message === undefined &&
                 requestAnchor &&
                 requestAnchor.conversationId === options.conversationId &&
@@ -2032,9 +2037,9 @@ export class AbstractClient {
             const requestHistories = this.applyTextOnlyFilter(histories)
             this.context.setHistoryMessages(requestHistories)
 
-            // 临时背景路径保护原始提问/已选历史与锚点，避免 adapter 原地预处理污染。
+            // 临时内容路径保护原始提问/已选历史与锚点，避免 adapter 原地预处理污染。
             const modelResponse = await this._sendMessage(
-                hasTransientContext ? structuredClone(requestHistories) : requestHistories,
+                hasTransientContext || sensitive ? structuredClone(requestHistories) : requestHistories,
                 apiKey,
                 options
             )
@@ -2065,10 +2070,14 @@ export class AbstractClient {
             options._beforeStreamChatEffects?.()
 
             // 保存用户请求
-            if (thisRequestMsg && this.shouldPersistHistory(thisRequestMsg)) {
-                await this.historyManager.saveHistory(thisRequestMsg, options.conversationId)
-                options.parentMessageId = thisRequestMsg.id
-                modelResponse.parentId = thisRequestMsg.id
+            const historyUserMessage =
+                sensitive && thisRequestMsg?.role === 'user'
+                    ? { ...thisRequestMsg, content: options.historyUserContent }
+                    : thisRequestMsg
+            if (historyUserMessage && this.shouldPersistHistory(historyUserMessage)) {
+                await this.historyManager.saveHistory(historyUserMessage, options.conversationId)
+                options.parentMessageId = historyUserMessage.id
+                modelResponse.parentId = historyUserMessage.id
             }
 
             if (modelResponse.toolCalls && modelResponse.toolCalls.length > 0) {
@@ -2077,7 +2086,7 @@ export class AbstractClient {
                 const resolvedOrOriginal = modelResponse.toolCalls.map(
                     toolCall => this.resolveExecutableToolCall(toolCall, options) || toolCall
                 )
-                const uniqueToolCalls = this.deduplicateToolCalls(resolvedOrOriginal)
+                const uniqueToolCalls = this.deduplicateToolCalls(resolvedOrOriginal, sensitive)
                 if (uniqueToolCalls.length < modelResponse.toolCalls.length) {
                     this.logger.info(
                         `[Tool] 保存前仅去除确定性重复调用: ${modelResponse.toolCalls.length} -> ${uniqueToolCalls.length}`
@@ -2086,24 +2095,34 @@ export class AbstractClient {
                 modelResponse.toolCalls = uniqueToolCalls
             }
 
-            // 保存模型响应
+            // 工具中间响应只供 BYM 展开转发的续传使用；最终回复仍接在已保存的原始 user 后。
+            const hasToolCalls = modelResponse.toolCalls?.length > 0
+            if (sensitive) {
+                modelResponse.parentId = options.parentMessageId
+                // 只对外保存/返回最终可见回复；中间工具轮仍保留协议所需的思考字段。
+                if (!hasToolCalls && Array.isArray(modelResponse.content)) {
+                    modelResponse.content = modelResponse.content.filter(part => part?.type !== 'reasoning')
+                }
+            }
             if (this.shouldPersistHistory(modelResponse)) {
                 const filteredResponse = this.filterToolCallJsonFromResponse(modelResponse)
                 if (filteredResponse.content?.length > 0 || filteredResponse.toolCalls?.length > 0) {
-                    if (turnHistory && modelResponse.toolCalls?.length > 0) {
+                    if (turnHistory && hasToolCalls) {
                         turnHistory.push(structuredClone(filteredResponse))
                     }
-                    await this.historyManager.saveHistory(filteredResponse, options.conversationId)
+                    if (!sensitive || !hasToolCalls) {
+                        await this.historyManager.saveHistory(filteredResponse, options.conversationId)
+                    }
                 }
             }
 
-            options.parentMessageId = modelResponse.id
+            if (!sensitive || !hasToolCalls) options.parentMessageId = modelResponse.id
 
             // 使用改进的逻辑处理工具调用
-            if (modelResponse.toolCalls && modelResponse.toolCalls.length > 0) {
+            if (hasToolCalls) {
                 // 初始化工具调用追踪状态
                 this.initToolCallTracking(options)
-                const deduplicatedToolCalls = this.deduplicateToolCalls(modelResponse.toolCalls)
+                const deduplicatedToolCalls = this.deduplicateToolCalls(modelResponse.toolCalls, sensitive)
                 if (deduplicatedToolCalls.length < modelResponse.toolCalls.length) {
                     this.logger.info(
                         `[Tool] 去重后工具调用数: ${modelResponse.toolCalls.length} -> ${deduplicatedToolCalls.length}`
@@ -2112,20 +2131,15 @@ export class AbstractClient {
                 const loopSignal = this.updateToolCallTracking(options, deduplicatedToolCalls)
                 const filteredToolCalls = deduplicatedToolCalls
 
-                const intermediateTextContent = modelResponse.content?.filter(c => c.type === 'text') || []
-                let intermediateText = intermediateTextContent
-                    .map(c => c.text)
-                    .join('')
-                    .trim()
-                if (intermediateText) {
-                    const { cleanText } = parseXmlToolCalls(intermediateText)
-                    intermediateText = cleanText
-                }
-                if (this.onMessageWithToolCall || options.onMessageWithToolCall) {
+                if (!sensitive && (this.onMessageWithToolCall || options.onMessageWithToolCall)) {
+                    const intermediateText = (modelResponse.content?.filter(c => c.type === 'text') || [])
+                        .map(c => c.text)
+                        .join('')
+                        .trim()
                     const callback = options.onMessageWithToolCall || this.onMessageWithToolCall
                     try {
                         await callback({
-                            intermediateText, // 中间文本回复（已过滤工具调用JSON）
+                            intermediateText: parseXmlToolCalls(intermediateText).cleanText,
                             contents: modelResponse.content, // 完整内容
                             toolCalls: deduplicatedToolCalls, // 去重后的工具调用信息
                             isIntermediate: true // 标记为中间消息
@@ -2140,7 +2154,17 @@ export class AbstractClient {
 
                 // 记录日志
                 if (!options._toolCallLogs) options._toolCallLogs = []
-                options._toolCallLogs.push(...toolCallLogs)
+                options._toolCallLogs.push(
+                    ...(sensitive
+                        ? toolCallLogs.map(({ duration, isError }) => ({
+                              name: 'tool',
+                              args: {},
+                              result: '',
+                              duration,
+                              isError
+                          }))
+                        : toolCallLogs)
+                )
 
                 // 保存工具调用结果到历史
                 const tcMsgId = crypto.randomUUID()
@@ -2148,11 +2172,13 @@ export class AbstractClient {
                     role: 'tool',
                     content: toolCallResults,
                     id: tcMsgId,
-                    parentId: options.parentMessageId
+                    parentId: modelResponse.id
                 }
-                options.parentMessageId = tcMsgId
                 if (turnHistory) turnHistory.push(structuredClone(toolCallResultMessage))
-                await this.historyManager.saveHistory(toolCallResultMessage, options.conversationId)
+                if (!sensitive) {
+                    options.parentMessageId = tcMsgId
+                    await this.historyManager.saveHistory(toolCallResultMessage, options.conversationId)
+                }
                 const identicalThreshold =
                     this.toolCallLimitConfig?.maxConsecutiveIdenticalCalls ||
                     DEFAULT_TOOL_CALL_LIMIT.maxConsecutiveIdenticalCalls
@@ -2189,12 +2215,14 @@ export class AbstractClient {
             }
         }
 
-        if (!asyncLocalStorage.getStore()) {
-            return asyncLocalStorage.run(this.context, async () => {
-                return logicFn()
-            })
-        } else {
-            return logicFn()
+        try {
+            if (!asyncLocalStorage.getStore()) return await asyncLocalStorage.run(this.context, logicFn)
+            return await logicFn()
+        } finally {
+            if (sensitive && message !== undefined) {
+                this.resetToolCallTracking(options)
+                if (this.context.getOptions?.() === options) this.context.setHistoryMessages([])
+            }
         }
     }
 
@@ -2525,7 +2553,7 @@ export class AbstractClient {
      * @param {Array} toolCalls - 原始工具调用列表
      * @returns {Array} 去重后的工具调用列表
      */
-    deduplicateToolCalls(toolCalls) {
+    deduplicateToolCalls(toolCalls, sensitive = false) {
         if (!toolCalls || toolCalls.length <= 1) return toolCalls
 
         const deduplicated = []
@@ -2539,7 +2567,7 @@ export class AbstractClient {
                 const prevSig = this.buildToolCallSignature([prev])
                 const curSig = this.buildToolCallSignature([tc])
                 if (prevSig === curSig) {
-                    this.logger.debug(`[Tool] 去重: 跳过连续相同调用 ${tc.function?.name}`)
+                    if (!sensitive) this.logger.debug(`[Tool] 去重: 跳过连续相同调用 ${tc.function?.name}`)
                     continue
                 }
             }
@@ -2603,6 +2631,7 @@ export class AbstractClient {
 
     resolveExecutableToolCall(toolCall, options = {}) {
         const name = toolCall?.function?.name || toolCall?.name
+        const diagnosticName = Array.isArray(options.historyUserContent) ? '[已省略]' : name
         if (!name) {
             this.logger.warn('[Tool] 拒绝无效工具调用: unknown_tool')
             return null
@@ -2623,7 +2652,7 @@ export class AbstractClient {
             return attachToolMetadata(toolCall, availableIdentityMatch)
         }
         if (hasExplicitExposedTools && hasExplicitToolCallIdentity) {
-            this.logger.warn(`[Tool] 拒绝未暴露工具调用: ${name}`)
+            this.logger.warn(`[Tool] 拒绝未暴露工具调用: ${diagnosticName}`)
             return null
         }
 
@@ -2640,12 +2669,12 @@ export class AbstractClient {
         }
 
         if (exposedMatches.length > 1) {
-            this.logger.warn(`[Tool] 忽略无法唯一定位的工具调用: ${name}`)
+            this.logger.warn(`[Tool] 忽略无法唯一定位的工具调用: ${diagnosticName}`)
             return null
         }
 
         if (hasExplicitExposedTools) {
-            this.logger.warn(`[Tool] 拒绝未暴露工具调用: ${name}`)
+            this.logger.warn(`[Tool] 拒绝未暴露工具调用: ${diagnosticName}`)
             return null
         }
 
@@ -2654,11 +2683,11 @@ export class AbstractClient {
             return attachToolMetadata(toolCall, availableMatches[0])
         }
         if (availableMatches.length > 1) {
-            this.logger.warn(`[Tool] 忽略无法唯一定位的工具调用: ${name}`)
+            this.logger.warn(`[Tool] 忽略无法唯一定位的工具调用: ${diagnosticName}`)
             return null
         }
 
-        this.logger.warn(`[Tool] 拒绝无效工具调用: ${name}`)
+        this.logger.warn(`[Tool] 拒绝无效工具调用: ${diagnosticName}`)
         return null
     }
 
@@ -2684,6 +2713,7 @@ export class AbstractClient {
      * @param {Object} [argsOverride] - 已解析参数
      */
     async recordRejectedToolAttempt(toolCall, reason, options = {}, argsOverride = undefined) {
+        if (Array.isArray(options.historyUserContent)) return
         const name = toolCall?.function?.name || toolCall?.name || 'unknown_tool'
         let args = argsOverride
         if (args === undefined) {
@@ -2976,7 +3006,9 @@ export class AbstractClient {
 
         let rawResult
         try {
-            rawResult = await tool.run(toolArgs, this.context)
+            rawResult = Array.isArray(options.historyUserContent)
+                ? await tool.run(toolArgs, this.context, { sensitive: true })
+                : await tool.run(toolArgs, this.context)
         } catch (error) {
             rawResult = {
                 content: [{ type: 'text', text: error.message }],

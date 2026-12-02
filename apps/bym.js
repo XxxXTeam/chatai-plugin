@@ -1,5 +1,11 @@
 import config from '../config/config.js'
-import { cleanCQCode, segment, renderSegmentsToText, buildEventTextWithAt } from '../src/utils/messageParser.js'
+import {
+    cleanCQCode,
+    segment,
+    renderSegmentsToText,
+    buildEventTextWithAt,
+    parseForwardMessage
+} from '../src/utils/messageParser.js'
 import { isMessageProcessed, markMessageProcessed, isSelfMessage } from '../src/utils/messageDedup.js'
 import { renderService } from '../src/services/media/RenderService.js'
 import { ensureScopeManager } from '../src/services/scope/ScopeManager.js'
@@ -591,14 +597,36 @@ ${contextText}
             // 使用 chatService.sendMessage 来正确处理上下文
             const { chatService } = await import('../src/services/llm/ChatService.js')
 
+            const imageLimit = 3
+            const images = imageUrls.slice(0, imageLimit).map(url => ({ type: 'image_url', image_url: { url } }))
+            const forwardImages = []
+            let forwardText
+            if (Array.isArray(e.message)) {
+                // 当前事件共享预算（包括嵌套转发）；普通图片先占用额度。触发和选人设仍只看原文。
+                const budget = { remainingForwards: 4, remainingImages: processImage ? imageLimit - images.length : 0 }
+                const forwardTextByIndex = new Map()
+                for (const [index, part] of e.message.entries()) {
+                    if (budget.remainingForwards <= 0) break
+                    if (part?.type !== 'forward' && part?.type !== 'node') continue
+                    try {
+                        const parsed = await parseForwardMessage(e, part, 0, budget)
+                        if (parsed.text) forwardTextByIndex.set(index, parsed.text)
+                        forwardImages.push(...parsed.contents.filter(content => content.type === 'image'))
+                    } catch {
+                        // 保留原转发占位，不阻断本轮回复。
+                    }
+                }
+                if (forwardTextByIndex.size) forwardText = cleanCQCode(buildEventTextWithAt(e, { forwardTextByIndex }))
+            }
+
             const chatResult = await chatService.sendMessage({
                 userId: fullUserId,
                 groupId: bymGroupId,
                 message: messageText,
-                images:
-                    processImage && imageUrls.length > 0
-                        ? imageUrls.slice(0, 3).map(url => ({ type: 'image_url', image_url: { url } }))
-                        : [],
+                images,
+                ...((forwardText !== undefined && forwardText !== messageText) || forwardImages.length > 0
+                    ? { bymForwardInput: { text: forwardText, images: forwardImages } }
+                    : {}),
                 mode: 'bym', // 标记为伪人模式
                 // 伪人模式在下方自行记录统计（含触发信息），避免同一次调用被记成 chat + bym 两条
                 skipStats: true,

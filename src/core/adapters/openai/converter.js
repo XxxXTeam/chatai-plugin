@@ -234,7 +234,7 @@ registerFromChaiteConverter('openai', source => {
 /**
  * Convert OpenAI format to Chaite IMessage
  */
-registerIntoChaiteConverter('openai', msg => {
+registerIntoChaiteConverter('openai', (msg, { suppressToolArgumentWarnings = false } = {}) => {
     switch (msg.role) {
         case 'assistant': {
             const content = msg.content
@@ -268,7 +268,7 @@ registerIntoChaiteConverter('openai', msg => {
             if (msg.tool_calls && msg.tool_calls.length > 0) {
                 toolCalls = msg.tool_calls.map(t => {
                     let args = t.function?.arguments ?? t.custom?.input
-                    args = parseToolArguments(args, 'input', !t.custom)
+                    args = parseToolArguments(args, 'input', !t.custom && !suppressToolArgumentWarnings)
                     const toolCall = {
                         id: normalizeToolCallId(t.id),
                         type: 'function',

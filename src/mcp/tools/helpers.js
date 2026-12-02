@@ -11,6 +11,7 @@ import http from 'node:http'
 import https from 'node:https'
 import zlib from 'node:zlib'
 import dns from 'node:dns/promises'
+import { addAbortListener } from 'node:events'
 import { fileURLToPath } from 'node:url'
 import { PLUGIN_DEVELOPERS } from '../../utils/common.js'
 import {
@@ -67,7 +68,7 @@ const QQ_HONOR_PAGE_MAX_BYTES = 2 * 1024 * 1024
  * 故在流式读取过程中累计字节数，超限立即中止并释放连接。
  *
  * @param {string} url - 请求地址
- * @param {RequestInit} [options] - fetch 选项；其中的 signal 会被本函数的超时信号覆盖
+ * @param {RequestInit} [options] - fetch 选项；signal 与本函数的超时共同生效
  * @param {{ timeoutMs: number, maxBytes: number, label?: string }} limits - 超时与大小上限
  * @returns {Promise<{ response: Response, buffer: Buffer }>} 响应对象与完整响应体
  * @throws {Error} 超时、网络失败或响应体超限时抛出
@@ -124,6 +125,7 @@ async function requestPinnedOnce(safeUrl, options, signal, maxBytes, label) {
     }
 
     const transport = safeUrl.protocol === 'https:' ? https : http
+    signal.throwIfAborted()
     return await new Promise((resolve, reject) => {
         const request = transport.request(
             safeUrl,
@@ -156,7 +158,8 @@ async function requestPinnedOnce(safeUrl, options, signal, maxBytes, label) {
                 }
 
                 if (response.status >= 300 && response.status < 400) {
-                    incoming.resume()
+                    // 下一跳可能先结束并清掉计时器，不能让这一跳继续读响应体。
+                    incoming.destroy()
                     resolve({ response, buffer: Buffer.alloc(0) })
                     return
                 }
@@ -199,6 +202,20 @@ async function requestPinnedOnce(safeUrl, options, signal, maxBytes, label) {
     })
 }
 
+async function resolvePinnedUrl(url, lookup, signal) {
+    signal.throwIfAborted()
+    let listener
+    const aborted = new Promise((_, reject) => {
+        listener = addAbortListener(signal, () => reject(signal.reason))
+    })
+    try {
+        // 系统 dns.lookup 无法中止；到期不再等待，也不使用迟到的结果发包。
+        return await Promise.race([assertSafeUrl(url, lookup), aborted])
+    } finally {
+        listener[Symbol.dispose]()
+    }
+}
+
 export async function fetchWithLimit(url, options = {}, limits) {
     const { timeoutMs, maxBytes, label = 'fetch', maxRedirects = 5, lookup = dns.lookup } = limits
     const controller = new AbortController()
@@ -214,7 +231,7 @@ export async function fetchWithLimit(url, options = {}, limits) {
 
     try {
         for (let redirectCount = 0; ; redirectCount++) {
-            const safeUrl = await assertSafeUrl(currentUrl, lookup)
+            const safeUrl = await resolvePinnedUrl(currentUrl, lookup, signal)
             const { response, buffer } = await requestPinnedOnce(
                 safeUrl,
                 {

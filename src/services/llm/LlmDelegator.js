@@ -25,6 +25,7 @@ import { LlmService } from './LlmService.js'
 import { channelManager } from './ChannelManager.js'
 import { computeDelay, classifyRetryError, expectRetryable, pickChannelRetryPolicy } from './BackoffPolicy.js'
 import { PromptCacheService } from './PromptCacheService.js'
+import { projectLogError } from '../stats/LogMetadata.js'
 import config from '../../../config/config.js'
 import { channelDisplayHealthStore } from '../health/channelDisplayHealth.js'
 import { getChannelConfigSignature, isRealDelegateSuccessSource } from '../health/ChannelDisplayHealthStore.js'
@@ -278,6 +279,16 @@ export async function delegateRequest(params) {
         lockChannel = false
     } = params
 
+    const sensitive = Array.isArray(requestOptions.historyUserContent)
+    // 原始异常只用于当前尝试的分类；不要把 provider 回显交给日志、渠道或上层。
+    const safeError = (error, category) => {
+        const { status, code, type } = projectLogError(error)
+        return Object.assign(new Error(`模型请求失败 (${category}${status ? `, HTTP ${status}` : ''})`), {
+            status,
+            code,
+            type
+        })
+    }
     const testObserver = lockChannel ? modelTestObserver : null
     await channelManager.init()
     if (testObserver?.shouldCancelBeforeSend?.()) return null
@@ -677,6 +688,7 @@ export async function delegateRequest(params) {
                         if (typeof chunk === 'string') {
                             streamText += chunk
                         } else if (chunk && typeof chunk === 'object') {
+                            if (sensitive && (chunk.type === 'reasoning' || chunk.type === 'reasoning_delta')) continue
                             if (captureUsage && chunk.type === 'usage') {
                                 streamUsage = readChatStreamUsage(chunk.usage) || streamUsage
                                 continue
@@ -821,9 +833,9 @@ export async function delegateRequest(params) {
                 break
             } catch (error) {
                 if (testObserver?.shouldCancelBeforeSend?.()) return null
-                lastError = error
-                const errorMsg = error.message || ''
                 const errorType = error.code === MODEL_MISMATCH ? 'model-mismatch' : classifyRetryError(error).type
+                lastError = sensitive ? safeError(error, errorType) : error
+                const errorMsg = lastError.message || ''
 
                 if (error.code !== MODEL_MISMATCH) {
                     logger.error(`[LlmDelegator] ${source} 模型 ${model} 请求失败 (${errorType}): ${errorMsg}`)
@@ -840,7 +852,10 @@ export async function delegateRequest(params) {
                                 isRetry: alreadyReported
                             })
                         } catch (reportErr) {
-                            logger.debug('[LlmDelegator] 上报渠道错误失败:', reportErr.message)
+                            logger.debug(
+                                '[LlmDelegator] 上报渠道错误失败:',
+                                sensitive ? projectLogError(reportErr) : reportErr.message
+                            )
                         }
                     }
                 }
@@ -957,6 +972,8 @@ export async function delegateRequest(params) {
 
             if (!fallbackEnabled) break
         }
+    } catch (error) {
+        throw sensitive ? safeError(error, classifyRetryError(error).type) : error
     } finally {
         for (const channelId of startedChannels) {
             channelManager.endRequest(channelId)
