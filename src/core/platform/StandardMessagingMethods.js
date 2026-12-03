@@ -3,6 +3,7 @@
  * @module core/platform/StandardMessagingMethods
  */
 
+import { addAbortListener } from 'node:events'
 import {
     getGlobalBotContainer as getGlobalBot,
     hasStandardTarget as isProvided,
@@ -17,6 +18,32 @@ import {
     serializeOneBotMessage,
     StandardMessage
 } from './StandardMessage.js'
+
+async function waitForForwardLookup(target, id, signal, deadline) {
+    signal.throwIfAborted()
+    let listener
+    const aborted = new Promise((_, reject) => {
+        listener = addAbortListener(signal, () => reject(signal.reason))
+    })
+    try {
+        // 先注册 race，再开始查询；适配器同步抛错时也会消费到期信号。
+        const lookup = Promise.resolve().then(() => {
+            signal.throwIfAborted()
+            const getForwardMsg = target?.getForwardMsg
+            signal.throwIfAborted()
+            // 目标取值或微任务排队可能耗尽预算，而中止定时器尚未运行。
+            if (deadline !== undefined && performance.now() >= deadline) {
+                throw new DOMException('转发查询超时', 'TimeoutError')
+            }
+            if (typeof getForwardMsg !== 'function') throw new UnsupportedBotApiError('target.getForwardMsg')
+            return Reflect.apply(getForwardMsg, target, [id])
+        })
+        // 只停止 ChatAI 等待，迟到的结果或拒绝仍由 race 消费。
+        return await Promise.race([lookup, aborted])
+    } finally {
+        listener[Symbol.dispose]()
+    }
+}
 
 export const StandardMessagingMethods = {
     /**
@@ -414,22 +441,21 @@ export const StandardMessagingMethods = {
      * 获取合并转发内容并统一为消息数组。
      * @param {string} id - 转发资源 ID
      * @param {Object} [options] - 查询目标
-     * @param {AbortSignal} [options.signal] - 只允许使用能取消单次请求的适配器
+     * @param {AbortSignal} [options.signal] - 仅限 ChatAI 等待一次目标查询，不传给适配器
+     * @param {number} [options.deadline] - 有 signal 时的绝对截止（performance.now() 时基）
      * @returns {Promise<Array>} 转发消息数组
      */
     async getForwardMessage(id, options = {}) {
         const { signal } = options
         signal?.throwIfAborted()
-        // 旧适配器可能忽略 signal；不要发出无法取消（甚至会断开共享连接）的请求。
-        if (signal && this.bot?.adapter?.supportsForwardAbort !== true) {
-            throw new UnsupportedBotApiError('abortable getForwardMsg')
-        }
         const { groupId: targetGroupId, userId: targetUserId } = resolveStandardTarget(this.event, options, false)
         if (isProvided(targetGroupId) || isProvided(targetUserId)) {
             try {
                 const target = isProvided(targetGroupId) ? this.group(targetGroupId) : this.friend(targetUserId)
-                if (typeof target?.getForwardMsg === 'function') {
-                    const reply = signal ? await target.getForwardMsg(id, { signal }) : await target.getForwardMsg(id)
+                if (signal || typeof target?.getForwardMsg === 'function') {
+                    const reply = signal
+                        ? await waitForForwardLookup(target, id, signal, options.deadline)
+                        : await target.getForwardMsg(id)
                     const result = this.assertReadResult(reply, 'target.getForwardMsg')
                     if (result === null) throw new UnsupportedBotApiError('target.getForwardMsg')
                     const data = result?.data || result
@@ -439,7 +465,8 @@ export const StandardMessagingMethods = {
                 if (error?.code !== 'UNSUPPORTED_BOT_API') throw error
             }
         }
-        if (signal) throw new UnsupportedBotApiError('abortable getForwardMsg')
+        // 限时调用可能已停止等待目标结果，不能因迟到的未命中再发请求。
+        if (signal) throw new UnsupportedBotApiError('target.getForwardMsg')
         const result = await this.callAction('get_forward_msg', { id }, { strict: true })
         const data = result?.data || result
         return Array.isArray(data) ? data : data?.messages || data?.message || []

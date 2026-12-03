@@ -69,7 +69,7 @@ const QQ_HONOR_PAGE_MAX_BYTES = 2 * 1024 * 1024
  *
  * @param {string} url - 请求地址
  * @param {RequestInit} [options] - fetch 选项；signal 与本函数的超时共同生效
- * @param {{ timeoutMs: number, maxBytes: number, label?: string }} limits - 超时与大小上限
+ * @param {{ timeoutMs: number, maxBytes: number, label?: string, deadline?: number }} limits - 超时、大小上限与可选绝对截止（performance.now() 时基）
  * @returns {Promise<{ response: Response, buffer: Buffer }>} 响应对象与完整响应体
  * @throws {Error} 超时、网络失败或响应体超限时抛出
  */
@@ -99,6 +99,12 @@ async function normalizePinnedRequestBody(body, headers) {
     throw new Error('安全抓取不支持该请求体类型')
 }
 
+function assertFetchDeadline(deadline, label) {
+    if (deadline !== undefined && performance.now() >= deadline) {
+        throw new DOMException(`${label} 请求超时`, 'TimeoutError')
+    }
+}
+
 /**
  * 使用已校验 DNS 地址发起单跳请求，消除校验与连接之间的二次解析窗口。
  * @param {URL} safeUrl - assertSafeUrl 返回的 URL
@@ -106,9 +112,10 @@ async function normalizePinnedRequestBody(body, headers) {
  * @param {AbortSignal} signal - 中止信号
  * @param {number} maxBytes - 响应体上限
  * @param {string} label - 日志标签
+ * @param {number} [deadline] - 绝对截止（performance.now() 时基）
  * @returns {Promise<{response:Object, buffer:Buffer}>} 响应
  */
-async function requestPinnedOnce(safeUrl, options, signal, maxBytes, label) {
+async function requestPinnedOnce(safeUrl, options, signal, maxBytes, label, deadline) {
     const addresses = Array.isArray(safeUrl.safeAddresses) ? safeUrl.safeAddresses : []
     if (addresses.length === 0) throw new Error(`${label} 没有可用的已校验地址`)
     const selected = addresses[0]
@@ -126,6 +133,7 @@ async function requestPinnedOnce(safeUrl, options, signal, maxBytes, label) {
 
     const transport = safeUrl.protocol === 'https:' ? https : http
     signal.throwIfAborted()
+    assertFetchDeadline(deadline, label)
     return await new Promise((resolve, reject) => {
         const request = transport.request(
             safeUrl,
@@ -217,7 +225,7 @@ async function resolvePinnedUrl(url, lookup, signal) {
 }
 
 export async function fetchWithLimit(url, options = {}, limits) {
-    const { timeoutMs, maxBytes, label = 'fetch', maxRedirects = 5, lookup = dns.lookup } = limits
+    const { timeoutMs, maxBytes, label = 'fetch', maxRedirects = 5, lookup = dns.lookup, deadline } = limits
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(new Error(`${label} 请求超时`)), timeoutMs)
     const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal
@@ -231,6 +239,7 @@ export async function fetchWithLimit(url, options = {}, limits) {
 
     try {
         for (let redirectCount = 0; ; redirectCount++) {
+            assertFetchDeadline(deadline, label)
             const safeUrl = await resolvePinnedUrl(currentUrl, lookup, signal)
             const { response, buffer } = await requestPinnedOnce(
                 safeUrl,
@@ -240,7 +249,8 @@ export async function fetchWithLimit(url, options = {}, limits) {
                 },
                 signal,
                 maxBytes,
-                label
+                label,
+                deadline
             )
 
             if (response.status < 300 || response.status >= 400) {

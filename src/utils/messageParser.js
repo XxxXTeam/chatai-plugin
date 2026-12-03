@@ -1285,7 +1285,8 @@ async function readBudgetedForwardImage(url, budget, io) {
     if (url.startsWith('http://') || url.startsWith('https://')) {
         if (!canStartForwardIo(io)) return null
         budget.remainingImages--
-        image = (await fetchImage(url, { quiet: true, signal: io.signal }))?.base64
+        image = (await fetchImage(url, { quiet: true, ...io }))?.base64
+        if (!canStartForwardIo(io)) return null
     } else if (url.startsWith('base64://')) {
         budget.remainingImages--
         image = url.slice('base64://'.length)
@@ -1381,11 +1382,14 @@ export async function parseForwardMessage(e, forwardElement, depth = 0, budget) 
         const fwdId = forwardElement.id || forwardElement.data?.id || forwardElement.resid || forwardElement.data?.resid
         if (!forwardMessages && fwdId && canStartForwardIo(io)) {
             try {
-                forwardMessages = await api.getForwardMessage(fwdId, {
+                const messages = await api.getForwardMessage(fwdId, {
                     groupId: e.group_id,
-                    ...(io && { signal: io.signal })
+                    ...io
                 })
-                parseMethod = 'standard_api'
+                if (canStartForwardIo(io)) {
+                    forwardMessages = messages
+                    parseMethod = 'standard_api'
+                }
             } catch (err) {
                 parseLog?.push(`[Forward] 标准转发查询失败: ${err.message}`)
             }
@@ -1763,7 +1767,8 @@ async function fetchImage(url, options = {}) {
             {
                 timeoutMs: options.timeoutMs ?? MESSAGE_IMAGE_TIMEOUT_MS,
                 maxBytes: MESSAGE_IMAGE_MAX_BYTES,
-                label: '消息图片'
+                label: '消息图片',
+                deadline: options.deadline
             }
         )
         if (!response.ok) throw new Error(`HTTP ${response.status}`)

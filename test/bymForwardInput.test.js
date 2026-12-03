@@ -50,7 +50,7 @@ function forwardFixture(apiInterface = 'chat') {
 function forwardEvent(message, getForwardMsg, fields = {}) {
     const e = { ...groupEvent(), message, msg: '', ...fields }
     e.bot = {
-        adapter: { id: 'OneBot', supportsForwardAbort: true },
+        adapter: { id: 'OneBot' },
         gml: new Map([[e.group_id, new Map([['12345', { card: '群名片' }]])]])
     }
     Object.setPrototypeOf(e.group, {
@@ -86,8 +86,8 @@ test('BYM current OneBot forward reaches the provider in segment order with inli
             { type: 'node', data: { name: '内联者', uin: '24567', content: [text('内联节点正文')] } },
             text(' 末尾')
         ],
-        async id => {
-            calls.push(id)
+        async (...args) => {
+            calls.push(args)
             return [node(text('#ai INNER_PRESET_KEY'), image(`base64://${png}`), forward(''))]
         }
     )
@@ -101,7 +101,7 @@ test('BYM current OneBot forward reaches the provider in segment order with inli
         /起始 \[转发消息\].*转发者: #ai INNER_PRESET_KEY.*转发者: \[转发消息\].*@群名片.*内联者: 内联节点正文.*末尾/s
     )
     assert.deepEqual(images, [pngUrl])
-    assert.deepEqual(calls, ['current-forward'])
+    assert.deepEqual(calls, [['current-forward']])
     assert.deepEqual(f.imageFetches, [])
     assert.deepEqual(replies, ['OK'])
     assert.ok(!wire.tools?.length)
