@@ -473,7 +473,7 @@ class StatsService {
             apiUsage?.model ||
             apiUsage?.responseModel ||
             null
-        const effectiveModel = reportedModel || model || 'unknown'
+        const effectiveModel = reportedModel || options.effectiveModel || model || 'unknown'
         let inputTokens = providedInputTokens
         let outputTokens = providedOutputTokens
         let cacheReadTokens = 0

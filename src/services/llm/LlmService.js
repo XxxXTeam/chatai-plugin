@@ -344,6 +344,8 @@ export class LlmService {
      * @param {string} [options.model] - 指定模型，用于选择对应的渠道
      * @param {string} [options.groupId] - 群组ID，传入时优先使用群独立渠道
      * @param {boolean} [options.enableTools] - 是否启用工具（默认false）
+     * @param {boolean} [options.preserveRequestedModel] - 不用群独立渠道默认模型替换显式模型
+     * @param {boolean} [options.trackSelectedKey] - 为审计返回已选的 Key 索引
      * @returns {Promise<OpenAIClient|GeminiClient|ClaudeClient>}
      */
     static async getChatClient(options = {}) {
@@ -352,6 +354,7 @@ export class LlmService {
 
         let targetModel = options.model || config.get('llm.models.chat') || config.get('llm.defaultModel')
         let channel = null
+        let bootstrapKey
         if (options.groupId) {
             try {
                 const sm = await ensureScopeManager()
@@ -363,7 +366,7 @@ export class LlmService {
                 }
                 if (resolved.channel) {
                     channel = resolved.channel
-                    targetModel = resolved.model
+                    if (!options.preserveRequestedModel || !options.model) targetModel = resolved.model
                 }
             } catch (e) {
                 if (options.enforceGroupChannelPolicy) throw e
@@ -374,9 +377,18 @@ export class LlmService {
         /* 回退到全局渠道 */
         if (!channel) {
             const channels = channelManager.getAll()
-            channel = channels.find(c => c.enabled !== false && c.models?.includes(targetModel))
+            channel = options.preferRankedChannel
+                ? channelManager.getBestChannel(targetModel, { requireUsableKey: true })
+                : channels.find(c => c.enabled !== false && c.models?.includes(targetModel))
             if (!channel) {
-                channel = channels.find(c => c.enabled !== false && c.apiKey)
+                // Keep a client when the primary has no eligible route: the delegator checks
+                // support before sending and may still be able to dispatch a configured backup.
+                channel = options.preferRankedChannel
+                    ? channels.find(c => {
+                          bootstrapKey = channelManager.peekUsableChannelKey(c)
+                          return Boolean(bootstrapKey)
+                      })
+                    : channels.find(c => c.enabled !== false && c.apiKey)
             }
         }
 
@@ -388,7 +400,7 @@ export class LlmService {
         const ClientClass =
             adapterType === 'gemini' ? GeminiClient : adapterType === 'claude' ? ClaudeClient : OpenAIClient
 
-        const keyInfo = channelManager.getChannelKey(channel)
+        const keyInfo = bootstrapKey ? { key: bootstrapKey } : channelManager.getChannelKey(channel)
         logger.debug(
             `[LlmService] getChatClient 选择渠道: ${channel.name}, 模型: ${targetModel}, 适配器: ${adapterType}`
         )
@@ -410,6 +422,7 @@ export class LlmService {
             systemPromptConfig: normalizeSystemPromptConfig(channel.systemPromptConfig, channel.overrides),
             channelId: channel.id,
             channelName: channel.name,
+            ...(options.trackSelectedKey ? { keyIndex: keyInfo.keyIndex } : {}),
             features: ['chat'],
             tools: [],
             imageConfig: channel.imageConfig || {},
@@ -422,6 +435,8 @@ export class LlmService {
             id: channel.id,
             name: channel.name,
             model: targetModel,
+            keyIndex: keyInfo.keyIndex,
+            ...(bootstrapKey ? { bootstrapOnly: true } : {}),
             maxCharacters: channel.advanced?.llm?.maxCharacters || 0,
             /* 暴露温度覆盖配置，供绕过 ChatService 的调用方（Galgame/bym 等）解析温度 */
             llm: channel.advanced?.llm || {},

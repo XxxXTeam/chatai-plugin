@@ -90,6 +90,32 @@ function makeMockClient(script = []) {
     return client
 }
 
+test('Key trace follows the client actually selected after rotation, not its previous proposal', async t => {
+    const channel = makeChannel('trace-actual-key', { models: ['trace-model'] })
+    const error = Object.assign(new Error('fixture quota'), { status: 429 })
+    const first = makeMockClient([error])
+    const next = makeMockClient(['next key replied'])
+    t.mock.method(channelManager, 'getNextAvailableKey', () => ({ keyIndex: 1 }))
+    let trace
+    await runDelegate(
+        {
+            initialModel: 'trace-model',
+            initialChannel: channel,
+            initialClient: first,
+            clientFactory: async () => ({ client: next, keyIndex: 2 }),
+            onRouteTrace: snapshot => {
+                trace = snapshot
+            }
+        },
+        [channel]
+    )
+    assert.deepEqual([first.calls.length, next.calls.length, trace.keyIndex], [1, 1, 2])
+    assert.deepEqual(
+        trace.switchChain.filter(step => step.type === 'key').map(({ fromKey, toKey }) => [fromKey, toKey]),
+        [[1, 3]]
+    )
+})
+
 /** 统一执行：注入测试渠道 + mock 客户端工厂，跳过退避；fallbackModels 可选覆盖备选模型配置 */
 async function runDelegate(params, channels, extra = {}) {
     for (const ch of channels) channelManager.channels.set(ch.id, ch)
@@ -110,6 +136,7 @@ async function runDelegate(params, channels, extra = {}) {
             requestOptions: params.requestOptions || {},
             source: params.source || 'test-delegator',
             testMode: true,
+            onRouteTrace: params.onRouteTrace,
             ...(params.lockChannel !== undefined ? { lockChannel: params.lockChannel } : {})
         })
     } finally {
@@ -181,7 +208,7 @@ describe('delegateRequest 模型-渠道过滤与主模型成功', () => {
                 initialModel: 'deepseek',
                 initialChannel: qwenOnly,
                 initialClient: makeMockClient([]),
-                clientFactory: async (channel, baseOptions, { model }) => {
+                clientFactory: async channel => {
                     assert.equal(channel.id, 'ds', '应当只对支持渠道构造客户端')
                     return { client: dsMock, keyIndex: 0 }
                 }
@@ -211,7 +238,14 @@ describe('delegateRequest 空响应处理', () => {
 
         assert.equal(res.response.contents[0].text, 'ok-after-empty')
         assert.equal(mock.calls.length, 2)
-        assert.ok(res.switchChain.some(s => s.type === 'success'))
+        assert.deepEqual(
+            res.switchChain.map(s => [s.type, s.reason]),
+            [
+                ['init', undefined],
+                ['retry', 'empty'],
+                ['success', undefined]
+            ]
+        )
     })
 
     test('空响应耗尽预算后无有效响应当返回空响应并记录错误', async () => {
@@ -303,6 +337,81 @@ describe('delegateRequest 备选模型', () => {
         assert.equal(res.response.contents[0].text, 'fallback-ok')
         assert.equal(res.usedChannel.id, 'ds-ch')
         assert.equal(res.fallbackUsed, true)
+        assert.deepEqual(
+            res.switchChain.filter(s => s.type === 'fallback').map(s => [s.channel, s.model]),
+            [['渠道-ds-ch', 'deepseek']]
+        )
+    })
+
+    test('结算轨迹区分未发出的备选，观察器抛错也不替换业务错误', async () => {
+        const primary = makeChannel('primary', { models: ['primary'] })
+        const reserve = makeChannel('reserve', { models: ['reserve'] })
+        const primaryClient = makeMockClient([new Error('429 quota exceeded')])
+        const reserveError = new Error('400 reserve failed')
+        const reserveClient = makeMockClient([reserveError])
+        const snapshots = []
+        await assert.rejects(
+            runDelegate(
+                {
+                    initialModel: 'primary',
+                    initialChannel: primary,
+                    clientFactory: async channel => {
+                        assert.ok(channel.id === 'primary' || channel.id === 'reserve')
+                        return { client: channel.id === 'primary' ? primaryClient : reserveClient, keyIndex: 0 }
+                    },
+                    onRouteTrace: trace => {
+                        snapshots.push(trace)
+                        throw new Error('observer failed')
+                    }
+                },
+                [primary, reserve],
+                { fallbackModels: ['unsent', 'reserve'] }
+            ),
+            error => error === reserveError
+        )
+        assert.equal(snapshots.length, 1)
+        const [trace] = snapshots
+        assert.equal(trace.usedChannel.id, 'reserve')
+        assert.equal(trace.usedModel, 'reserve')
+        assert.equal(trace.fallbackUsed, true)
+        assert.equal(trace.channelSwitched, true)
+        assert.deepEqual(
+            trace.switchChain.filter(s => s.type === 'fallback').map(s => [s.channel, s.model]),
+            [
+                [null, 'unsent'],
+                ['渠道-reserve', 'reserve']
+            ]
+        )
+        assert.deepEqual(trace.switchChain.at(-1), {
+            type: 'failure',
+            channel: '渠道-reserve',
+            model: 'reserve',
+            reason: 'client'
+        })
+        assert.equal(reserveClient.calls.length, 4)
+    })
+
+    test('成功结算只通知一次，异步观察器失败不会重送', async () => {
+        const ch = makeChannel('observer', { models: ['main'] })
+        const client = makeMockClient(['ok'])
+        const snapshots = []
+        const res = await runDelegate(
+            {
+                initialModel: 'main',
+                initialChannel: ch,
+                initialClient: client,
+                onRouteTrace: async trace => {
+                    snapshots.push(trace)
+                    trace.switchChain[0].channel = 'changed by observer'
+                    throw new Error('observer failed')
+                }
+            },
+            [ch]
+        )
+        assert.equal(res.response.contents[0].text, 'ok')
+        assert.equal(client.calls.length, 1)
+        assert.equal(snapshots.length, 1)
+        assert.equal(res.switchChain[0].channel, ch.name)
     })
 })
 

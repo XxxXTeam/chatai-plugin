@@ -12,6 +12,7 @@ import {
 import { getFromChaiteConverter, getFromChaiteToolConverter, getIntoChaiteConverter } from '../../utils/converter.js'
 import './converter.js'
 import { mergeToolDefinitions, resolveToolChoice } from '../tooling.js'
+import { observeProviderFetch, providerRequestOptions } from '../providerAttempt.js'
 
 const logger = chatLogger
 
@@ -118,7 +119,7 @@ export class ClaudeClient extends AbstractClient {
         return path
     }
 
-    buildClaudeClientOptions(apiKey, endpointMap = {}) {
+    buildClaudeClientOptions(apiKey, endpointMap = {}, providerAttempt = null) {
         const baseURL = this.baseUrl ? this.baseUrl.replace(/\/v1\/?$/i, '') : undefined
         const baseUrlClean = baseURL?.replace(/\/+$/, '') || ''
         const clientOptions = { apiKey, baseURL }
@@ -150,22 +151,30 @@ export class ClaudeClient extends AbstractClient {
         clientOptions.maxRetries = 0
         const entries = Object.entries(endpointMap).filter(([, endpointPath]) => endpointPath)
 
+        const auditedFetch = observeProviderFetch(fetch, providerAttempt)
         if (baseUrlClean && entries.length > 0) {
+            const basePath = new URL(baseUrlClean).pathname.replace(/\/+$/, '')
             clientOptions.fetch = async (url, init) => {
                 const originalUrl = url.toString()
                 const parsed = new URL(originalUrl)
+                const requestPath =
+                    basePath && parsed.pathname.startsWith(`${basePath}/`)
+                        ? parsed.pathname.slice(basePath.length)
+                        : parsed.pathname
                 const match = entries.find(
-                    ([apiPath]) => parsed.pathname === apiPath || parsed.pathname.startsWith(`${apiPath}/`)
+                    ([apiPath]) => requestPath === apiPath || requestPath.startsWith(`${apiPath}/`)
                 )
-                if (!match) return fetch(url, init)
+                if (!match) return auditedFetch(url, init)
 
                 const [apiPath, endpointPath] = match
                 const normalizedEndpointPath = this.normalizeClaudeEndpointPath(endpointPath)
-                const suffix = parsed.pathname.slice(apiPath.length)
+                const suffix = requestPath.slice(apiPath.length)
                 const targetUrl = `${baseUrlClean}${normalizedEndpointPath}${suffix}${parsed.search}`
                 logger.debug(`[Claude适配器] 使用自定义端点: ${targetUrl}`)
-                return fetch(targetUrl, init)
+                return auditedFetch(targetUrl, init)
             }
+        } else if (providerAttempt) {
+            clientOptions.fetch = auditedFetch
         }
 
         return clientOptions
@@ -188,8 +197,12 @@ export class ClaudeClient extends AbstractClient {
      * @returns {Promise<HistoryMessage & { usage: ModelUsage }>}
      */
     async _sendMessage(histories, apiKey, options) {
-        const sensitive = Array.isArray(options.historyUserContent)
-        const clientOptions = this.buildClaudeClientOptions(apiKey, this.getClaudeEndpointMap())
+        const sensitive = Array.isArray(options.historyUserContent) || Boolean(options.providerAttempt)
+        const clientOptions = this.buildClaudeClientOptions(
+            apiKey,
+            this.getClaudeEndpointMap(),
+            options.providerAttempt
+        )
         if (sensitive) clientOptions.logLevel = 'off'
         const client = new Anthropic(clientOptions)
 
@@ -239,7 +252,12 @@ export class ClaudeClient extends AbstractClient {
          * 同处 tools 数组，由服务端执行并返回 web_search_tool_result 块。
          */
         const hostedSearch = this.options?.nativeSearch
-        if (hostedSearch?.enabled && hostedSearch.provider === 'claude' && hostedSearch.tool) {
+        if (
+            !options.providerAttempt &&
+            hostedSearch?.enabled &&
+            hostedSearch.provider === 'claude' &&
+            hostedSearch.tool
+        ) {
             tools = mergeToolDefinitions(tools || [], [hostedSearch.tool])
         }
 
@@ -260,7 +278,13 @@ export class ClaudeClient extends AbstractClient {
         applyClaudeCacheBreakpoints(requestPayload)
 
         // 调用API
-        const response = await client.messages.create(requestPayload)
+        const sdkOptions = options.signal ? providerRequestOptions(options, clientOptions.timeout) : undefined
+        const response = await client.messages.create(requestPayload, sdkOptions)
+        options.providerAttempt?.metadata({
+            reportedModel: response?.model,
+            responseId: response?.id,
+            usage: response?.usage
+        })
 
         if (!sensitive) logger.info('[Claude适配器] API响应:', JSON.stringify(response).substring(0, 300))
 
@@ -279,7 +303,7 @@ export class ClaudeClient extends AbstractClient {
 
         // 检查文本内容中是否有非原生格式的工具调用
         // 支持: <tools>, <tool_call>, ```json, JSON数组
-        const textContents = contents.filter(c => c.type === 'text')
+        const textContents = options.providerAttempt ? [] : contents.filter(c => c.type === 'text')
         for (const textItem of textContents) {
             if (
                 textItem.text &&
@@ -319,7 +343,7 @@ export class ClaudeClient extends AbstractClient {
             model: response.model || model,
             role: 'assistant',
             content: contents,
-            toolCalls,
+            toolCalls: options.providerAttempt ? [] : toolCalls,
             usage
         }
     }

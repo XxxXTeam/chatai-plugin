@@ -12,6 +12,7 @@ import OpenAI from 'openai'
 import { StandardBotApi } from '../../src/core/platform/StandardBotApi.js'
 import { detectImageMagicBytes } from '../../src/core/utils/imageMagic.js'
 import { ProactiveChatService } from '../../src/services/group/ProactiveChatService.js'
+import { classifyRetryError, expectRetryable, pickChannelRetryPolicy } from '../../src/services/llm/BackoffPolicy.js'
 import { buildGroupAttention } from '../../src/services/llm/GroupAttention.js'
 import { normalizeInlineImageContent } from '../../src/services/llm/InlineImageDataUrl.js'
 import { projectLogError } from '../../src/services/stats/LogMetadata.js'
@@ -36,7 +37,9 @@ export function createBymFixture({
     probeSimplifiedStream = false,
     readPersistedHistory = false,
     debugLogging = false,
-    record = noop
+    record = noop,
+    sdkFetch = false,
+    sdkStream = false
 } = {}) {
     const safety = { blockedImports: 0, memoryAccessUpdates: 0 }
     function load(file, names, bindings = {}, transform = value => value) {
@@ -85,7 +88,8 @@ export function createBymFixture({
         logFailure: false,
         bodyOverride: null,
         presetPrompts: {},
-        fetchForwardImage: failIO
+        fetchForwardImage: failIO,
+        providerFetch: failIO
     }
     const wires = [],
         saves = [],
@@ -198,6 +202,14 @@ export function createBymFixture({
     const traceHelper = fs.existsSync(new URL(traceFile, root))
         ? load(traceFile, ['traceBymResponsesPayload'], { logService })
         : { traceBymResponsesPayload: noop }
+    const outputLimitFile = 'src/core/adapters/providerAttempt.js'
+    const outputLimitBinding = fs.existsSync(new URL(outputLimitFile, root))
+        ? load(outputLimitFile, ['ENFORCE_MEMORY_OUTPUT_LIMIT'])
+        : {}
+    const switchChainFile = 'src/services/stats/UsageSwitchChain.js'
+    const switchChainBindings = fs.existsSync(new URL(switchChainFile, root))
+        ? load(switchChainFile, ['formatUsageSwitchChain'])
+        : {}
     function response(output = [{ type: 'message', content: [{ type: 'output_text', text: 'OK' }] }]) {
         return {
             id: crypto.randomUUID(),
@@ -209,7 +221,7 @@ export function createBymFixture({
     }
     class FakeSDK {
         constructor(options) {
-            if (state.sseFrames || providerFetch || state.jsonReply) {
+            if (state.sseFrames || providerFetch || state.jsonReply || sdkFetch) {
                 return new OpenAI({
                     ...options,
                     ...(debugLogging && { logLevel: options.logLevel ?? 'debug', logger }),
@@ -220,6 +232,7 @@ export function createBymFixture({
                         wires.push(payload)
                         if (providerFetch) return providerFetch(parsedUrl, payload)
                         assert.equal(parsedUrl.hostname, 'offline.invalid')
+                        if (sdkFetch) return state.providerFetch(payload, wires.length, parsedUrl.pathname)
                         if (state.jsonReply) {
                             const reply = await state.jsonReply(payload, wires.length, parsedUrl.pathname)
                             return reply instanceof Response ? reply : Response.json(reply)
@@ -280,6 +293,7 @@ export function createBymFixture({
             ...tooling,
             ...converters,
             ...traceHelper,
+            ...outputLimitBinding,
             OpenAI: FakeSDK,
             chatLogger: logger,
             projectLogError,
@@ -328,7 +342,11 @@ export function createBymFixture({
         apiKey: 'fixture-key',
         logger,
         historyManager,
-        options: { apiInterface: 'responses', imageConfig: { transferMode: 'url' }, ready: async () => {} },
+        options: {
+            apiInterface: channelOverrides.apiInterface ?? 'responses',
+            imageConfig: { transferMode: 'url' },
+            ready: async () => {}
+        },
         context: {
             setOptions(options) {
                 this.options = options
@@ -412,7 +430,8 @@ export function createBymFixture({
     // Preserve the adapter identity but expose only sendMessage on the Responses path.
     const wiredClient = Object.create(realClient)
     wiredClient.sendMessage = (message, options) => {
-        finalOptions.push(structuredClone(options))
+        const { event: _event, ...snapshot } = options
+        finalOptions.push(structuredClone(snapshot))
         return realClient.sendMessage(message, options)
     }
     wiredClient.setOnMessageWithToolCall = noop
@@ -423,7 +442,7 @@ export function createBymFixture({
             if (state.forceDirectStream) return realClient.streamMessage.bind(realClient)
             // 显式 SSE 帧 fixtures 走 sendMessage 路径，交由 SDK fetch 消费帧。
             if (state.sseFrames) return undefined
-            if (providerFetch || directStream || channel.apiInterface === 'chat') {
+            if (providerFetch || sdkStream || directStream || channel.apiInterface === 'chat') {
                 return realClient.streamMessage.bind(realClient)
             }
             return undefined
@@ -440,21 +459,21 @@ export function createBymFixture({
             yield { type: 'usage', usage: { prompt_tokens: 10, completion_tokens: 2 } }
         }
     }
+    const channels = [channel, ...alternativeChannels.map(ch => ({ ...channel, ...ch }))]
+    const available = model => channels.filter(ch => ch.models.includes(model))
     const channelManager = {
-        channels: new Map([channel, ...alternativeChannels].map(candidate => [candidate.id, candidate])),
+        channels: new Map(channels.map(ch => [ch.id, ch])),
         init: async () => {},
-        getBestChannel: model =>
-            managed ? [channel, ...alternativeChannels].find(candidate => candidate.models.includes(model)) : null,
+        getBestChannel: model => (managed ? available(model)[0] ?? null : null),
         getAvailableChannels: (model, { excludeChannelId } = {}) =>
-            managed
-                ? [channel, ...alternativeChannels].filter(
-                      candidate => candidate.id !== excludeChannelId && candidate.models.includes(model)
-                  )
-                : [],
+            managed ? available(model).filter(candidate => candidate.id !== excludeChannelId) : [],
         getNextAvailableKey: () => null,
         getChannelKey: () => ({ key: 'fixture-key', keyIndex: 0 }),
         getCurrentBaseUrl: () => undefined,
-        getActualModel: (_channelId, model) => ({ actualModel: model, mapped: false }),
+        getActualModel: (id, model) => {
+            const actualModel = channelManager.channels.get(id)?.overrides?.modelMapping?.[model]
+            return { actualModel: actualModel || model, mapped: Boolean(actualModel) }
+        },
         startRequest: noop,
         endRequest: noop,
         reportUsage: noop,
@@ -494,6 +513,7 @@ export function createBymFixture({
         getGroupSettings: async () => ({}),
         checkUsageLimit: async () => ({ allowed: true }),
         isGlobalModelForbidden: async () => false,
+        getGroupSettings: async () => ({}),
         getGroupChannelConfig: async () => null,
         getEffectiveSettings: async () => ({}),
         getIndependentPrompt: async (_g, _u, prompt) => ({ prompt }),
@@ -602,6 +622,7 @@ export function createBymFixture({
             buildPersonalTagContext: () => state.tag,
             parsePersonalTagChanges: text => ({ text, changes: [] }),
             enforceMaxCharacters: noop,
+            ...switchChainBindings,
             statsService,
             global: {
                 chatAiSkillsLoader: {
@@ -640,6 +661,7 @@ export function createBymFixture({
         clearHistory: (...args) => chatService.clearHistory(...args),
         chatService,
         wiredClient,
+        contextManager,
         sendUnmanaged(stream) {
             return delegateRequest({
                 initialClient: wiredClient,

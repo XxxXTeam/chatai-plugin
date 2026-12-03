@@ -12,6 +12,7 @@ import { getFromChaiteConverter, getFromChaiteToolConverter, getIntoChaiteConver
 import './converter.js'
 import { statsService } from '../../../services/stats/StatsService.js'
 import { resolveToolChoice, generateDeterministicToolCallId } from '../tooling.js'
+import { observeProviderFetch, providerRequestOptions } from '../providerAttempt.js'
 
 const logger = chatLogger
 
@@ -21,6 +22,48 @@ const logger = chatLogger
  * @type {string}
  */
 const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash'
+let geminiSdkClientTag
+
+// @google/generative-ai 0.24 has no public per-request fetch hook. Reuse its model/body
+// settings, but dispatch the audited non-streaming REST request without changing global fetch.
+async function generateObservedContent(apiKey, model, contents, settings, options) {
+    geminiSdkClientTag ||= import('@google/generative-ai/package.json', { with: { type: 'json' } }).then(
+        ({ default: { version } }) => `genai-js/${version}`
+    )
+    const sdkTag = await geminiSdkClientTag
+    const headers = new Headers({
+        'content-type': 'application/json',
+        'x-goog-api-client': settings?.apiClient ? `${settings.apiClient} ${sdkTag}` : sdkTag,
+        'x-goog-api-key': apiKey
+    })
+    for (const [name, value] of new Headers(settings?.customHeaders)) headers.append(name, value)
+    const baseUrl = settings?.baseUrl || 'https://generativelanguage.googleapis.com'
+    const url = `${baseUrl}/${settings?.apiVersion || 'v1beta'}/${model.model}:generateContent`
+    const { signal, timeout } = providerRequestOptions(options, settings?.timeout)
+    const transportSignal =
+        timeout > 0 ? AbortSignal.any([signal, AbortSignal.timeout(timeout)].filter(Boolean)) : signal
+    const observedFetch = observeProviderFetch(fetch, options.providerAttempt, () => ({
+        effectiveModel: model.model.replace(/^models\//, ''),
+        stream: false
+    }))
+    const response = await observedFetch(url, {
+        method: 'POST',
+        headers,
+        signal: transportSignal,
+        body: JSON.stringify({
+            contents,
+            generationConfig: model.generationConfig,
+            safetySettings: model.safetySettings,
+            systemInstruction: model.systemInstruction
+        })
+    })
+    if (!response.ok) {
+        // Do not parse or propagate provider error bodies (they may echo private memory).
+        await response.body?.cancel().catch(() => {})
+        throw Object.assign(new Error(`Gemini HTTP ${response.status}`), { status: response.status })
+    }
+    return { response: await response.json() }
+}
 
 /**
  * @typedef {import('../../types').BaseClientOptions} BaseClientOptions
@@ -131,7 +174,7 @@ export class GeminiClient extends AbstractClient {
      * @returns {Promise<HistoryMessage & { usage: ModelUsage }>}
      */
     async _sendMessage(histories, apiKey, options) {
-        const sensitive = Array.isArray(options.historyUserContent)
+        const sensitive = Array.isArray(options.historyUserContent) || Boolean(options.providerAttempt)
         // 复用实例（按 apiKey 缓存），避免每个请求重复初始化 SDK
         const genAI = this._getGenAI(apiKey)
 
@@ -209,6 +252,7 @@ export class GeminiClient extends AbstractClient {
          */
         const hostedSearch = this.options?.nativeSearch
         const useGoogleSearch =
+            !options.providerAttempt &&
             hostedSearch?.enabled &&
             hostedSearch.provider === 'gemini' &&
             hostedSearch.tool &&
@@ -248,9 +292,9 @@ export class GeminiClient extends AbstractClient {
         )
 
         // 生成内容
-        const result = await generativeModel.generateContent({
-            contents
-        })
+        const result = options.providerAttempt
+            ? await generateObservedContent(apiKey, generativeModel, contents, requestOptions, options)
+            : await generativeModel.generateContent({ contents })
 
         const response = result.response
 
@@ -301,13 +345,25 @@ export class GeminiClient extends AbstractClient {
             reasoningTokens: response.usageMetadata?.thoughtsTokenCount || 0
         }
 
+        options.providerAttempt?.metadata({
+            reportedModel: response.modelVersion,
+            responseId: response.responseId,
+            usage: {
+                promptTokens: usage.promptTokens,
+                completionTokens: usage.completionTokens,
+                totalTokens: usage.totalTokens,
+                cacheReadTokens: response.usageMetadata?.cachedContentTokenCount,
+                reasoningTokens: response.usageMetadata?.thoughtsTokenCount
+            }
+        })
+
         return {
             id,
             parentId: options.parentMessageId,
             model,
             role: 'assistant',
             content: responseContents,
-            toolCalls,
+            toolCalls: options.providerAttempt ? [] : toolCalls,
             usage
         }
     }
@@ -319,7 +375,7 @@ export class GeminiClient extends AbstractClient {
      * @returns {Promise<AsyncGenerator<string, void, unknown>>}
      */
     async streamMessage(histories, options) {
-        const sensitive = Array.isArray(options.historyUserContent)
+        const sensitive = Array.isArray(options.historyUserContent) || Boolean(options.providerAttempt)
         const apiKey = await import('../../utils/helpers.js').then(m => m.getKey(this.apiKey, this.multipleKeyStrategy))
         // 支持自定义 baseUrl 和端点
         const customChatPath = this.endpoints?.chat || this.chatPath

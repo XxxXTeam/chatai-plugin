@@ -26,6 +26,7 @@ import {
     parsePersonalTagDefinitions
 } from '../storage/PersonalTagService.js'
 import { statsService } from '../stats/StatsService.js'
+import { formatUsageSwitchChain } from '../stats/UsageSwitchChain.js'
 import { enforceMaxCharacters } from '../../utils/common.js'
 import { resolveConfiguredToolChoice } from '../tools/ToolChoiceService.js'
 import { resolveThinkingOptions as resolveConfiguredThinkingOptions } from './ThinkingOptions.js'
@@ -97,6 +98,7 @@ export class ChatService {
      * @param {string} [options.prefixPersona] - 前缀人格（独立于普通人设）
      * @param {boolean} [options.disableTools=false] - 禁用工具调用
      * @param {boolean} [options.skipPersona=false] - 跳过人设获取（用于总结等场景）
+     * @param {Function} [options.onRouteTrace] - 上下文后处理前接收模型统计结算（含路由、成败与用量）
      * @returns {Promise<{response: Array, usage: Object, stream: boolean, debugInfo?: Object}>} 响应结果
      * @throws {Error} 当 userId 未提供或模型未配置时抛出错误
      */
@@ -156,6 +158,7 @@ export class ChatService {
             disableTools = false, // 禁用工具调用（用于防止递归）
             skipHistory = false, // 跳过历史记录（用于事件响应等场景）
             skipStats = false, // 跳过调用统计（调用方自行记录，避免一次调用产生两条记录）
+            onRouteTrace,
             skipPersona = false, // 跳过人设获取（用于总结等场景）
             temperature: overrideTemperature, // 覆盖温度参数
             maxTokens: overrideMaxTokens, // 覆盖最大token参数
@@ -1086,13 +1089,10 @@ export class ChatService {
         const requestStartTime = Date.now()
 
         // 追踪实际使用的模型和渠道（用于统计记录，即使 debugMode=false 也需要）
-        let actualUsedModel = llmModel
         let actualUsedChannel = channel
         let upstreamReportedModel = null
-        let actualFallbackUsed = false
-        let actualChannelSwitched = false
-        let actualTotalRetryCount = 0
-        let actualSwitchChain = []
+        let routeTrace
+        let formattedSwitchChain = null
         const presetParams = currentPreset?.modelParams || {}
         const baseMaxToken = channelLlm.maxTokens || presetParams.max_tokens || presetParams.maxTokens || 4000
 
@@ -1269,6 +1269,9 @@ export class ChatService {
                     resolveToolChoiceForChannel,
                     onClientBuilt: (_channel, builtClient) => attachIntermediateCallback(builtClient),
                     recordChatStreamUsage: source === 'chat' || isBym,
+                    onRouteTrace: trace => {
+                        routeTrace = trace
+                    },
                     event,
                     source,
                     isBym
@@ -1291,30 +1294,27 @@ export class ChatService {
                     lastError: delegateLastError = null
                 } = delegateResult
 
-                // 同步外部追踪变量（统计记录用）
-                actualUsedModel = delegateUsedModel
                 actualUsedChannel = delegateUsedChannel
-                actualFallbackUsed = delegateFallbackUsed
-                actualChannelSwitched = delegateChannelSwitched
-                actualTotalRetryCount = delegateTotalRetryCount
-                actualSwitchChain = delegateSwitchChain
+                // 兼容只返回原有结果字段的委托器调用；失败轨迹由回调提供。
+                routeTrace ??= {
+                    usedModel: delegateUsedModel,
+                    usedChannel: delegateUsedChannel,
+                    reportedModel: delegateUpstreamModel,
+                    fallbackUsed: delegateFallbackUsed,
+                    channelSwitched: delegateChannelSwitched,
+                    totalRetryCount: delegateTotalRetryCount,
+                    switchChain: delegateSwitchChain
+                }
 
                 let response = delegateResponse
                 finalUsage = delegateUsage
                 allToolLogs = delegateToolLogs
                 upstreamReportedModel = delegateUpstreamModel
                 lastError = delegateLastError
-                const switchChain = delegateSwitchChain
+                formattedSwitchChain = formatUsageSwitchChain(routeTrace.switchChain)
                 const retryStats = delegateRetryStats
 
-                if (!response && lastError) {
-                    if (debugInfo) {
-                        debugInfo.totalRetryCount = actualTotalRetryCount
-                        debugInfo.switchChain = switchChain.length > 1 ? switchChain : null
-                        debugInfo.channelSwitched = actualChannelSwitched
-                    }
-                    throw lastError
-                }
+                if (!response && lastError) throw lastError
 
                 if (!response) {
                     logger.warn('[ChatService] 所有模型和渠道尝试后仍无有效响应')
@@ -1353,29 +1353,14 @@ export class ChatService {
 
                 // 记录实际使用的模型和渠道切换信息
                 if (debugInfo) {
-                    debugInfo.usedModel = actualUsedModel
-                    debugInfo.fallbackUsed = actualFallbackUsed
-                    debugInfo.channelSwitched = actualChannelSwitched
-                    debugInfo.usedChannel = actualUsedChannel
-                        ? {
-                              id: actualUsedChannel.id,
-                              name: actualUsedChannel.name
-                          }
-                        : null
-                    debugInfo.totalRetryCount = actualTotalRetryCount
-                    // 格式化switchChain为可读字符串数组
-                    const formattedChain = switchChain.map(s => {
-                        if (s.type === 'init') return `初始: ${s.channel}`
-                        if (s.type === 'key') return `Key切换: ${s.channel} #${s.fromKey}->#${s.toKey} (${s.reason})`
-                        if (s.type === 'channel') return `渠道切换: ${s.from}->${s.to} (${s.reason})`
-                        if (s.type === 'retry') return `重试: ${s.channel} #${s.attempt} (${s.reason})`
-                        if (s.type === 'fallback') return `备选模型: ${s.model} @ ${s.channel} (${s.reason})`
-                        if (s.type === 'exhausted')
-                            return `渠道耗尽: ${s.model} (${s.channelsTried}/${s.totalChannels})`
-                        if (s.type === 'success') return `成功: ${s.channel} @ ${s.model}`
-                        return JSON.stringify(s)
-                    })
-                    debugInfo.switchChain = formattedChain.length > 1 ? formattedChain : null
+                    const { usedModel, usedChannel, fallbackUsed, channelSwitched, totalRetryCount, switchChain } =
+                        routeTrace
+                    debugInfo.usedModel = usedModel
+                    debugInfo.fallbackUsed = fallbackUsed
+                    debugInfo.channelSwitched = channelSwitched
+                    debugInfo.usedChannel = usedChannel ? { id: usedChannel.id, name: usedChannel.name } : null
+                    debugInfo.totalRetryCount = totalRetryCount
+                    debugInfo.switchChain = formattedSwitchChain
                     debugInfo.switchChainRaw = switchChain.length > 1 ? switchChain : null
 
                     // 添加详细的重试统计信息
@@ -1420,11 +1405,74 @@ export class ChatService {
                 }))
             }
         } catch (err) {
-            // 委托器失败时直接 throw lastError，下方 finally 的统计取不到（会记成"未知错误"）。
-            // 这里同步捕获的异常到 lastError 后原样抛出，保证调用统计/响应详情保留真实错误。
+            // 委托器保留原有异常契约，路由轨迹则由结算回调给出。
             lastError = lastError || err
             throw err
         } finally {
+            const responseText = Array.isArray(finalResponse)
+                ? finalResponse
+                      .filter(c => c?.type === 'text')
+                      .map(c => c.text)
+                      .join(isBym ? '\n' : '')
+                : ''
+            const replyUsable = isBym ? Boolean(responseText.trim()) : Boolean(finalResponse?.length)
+            const routeEnd = routeTrace?.switchChain.at(-1)
+            if (!replyUsable && routeEnd?.type === 'success') {
+                routeTrace.switchChain = [
+                    ...routeTrace.switchChain.slice(0, -1),
+                    { ...routeEnd, type: 'failure', reason: 'no-usable-response' }
+                ]
+                formattedSwitchChain = formatUsageSwitchChain(routeTrace.switchChain)
+                if (debugInfo) {
+                    debugInfo.switchChain = formattedSwitchChain
+                    debugInfo.switchChainRaw = routeTrace.switchChain
+                }
+            }
+            formattedSwitchChain ??= formatUsageSwitchChain(routeTrace?.switchChain)
+            const usedChannelForStats = routeTrace ? routeTrace.usedChannel : actualUsedChannel
+            const keyInfo =
+                usedChannelForStats?.id === actualUsedChannel?.id ? actualUsedChannel?.lastUsedKey || {} : {}
+            const routeFailure = routeTrace?.switchChain.at(-1)
+            const routeError = routeFailure?.type === 'failure' ? routeFailure.reason : null
+            const requestSuccess = replyUsable && !routeError
+            const errorMessage = requestSuccess
+                ? null
+                : routeError === 'no-usable-response'
+                  ? '模型未返回可用回复'
+                  : routeError || lastError?.message || '未知错误'
+            const routeStats = {
+                channelId: usedChannelForStats?.id ?? null,
+                channelName: usedChannelForStats?.name ?? null,
+                model: routeTrace?.usedModel || llmModel,
+                effectiveModel: routeTrace?.effectiveModel,
+                reportedModel: routeTrace?.reportedModel ?? null,
+                keyIndex: routeTrace?.keyIndex ?? keyInfo.keyIndex ?? -1,
+                stream: Boolean(useStreaming),
+                retryCount: routeTrace?.totalRetryCount ?? 0,
+                channelSwitched: routeTrace?.channelSwitched ?? false,
+                fallbackUsed: routeTrace?.fallbackUsed ?? false,
+                previousChannelId: routeTrace?.channelSwitched
+                    ? ((routeTrace.initialChannel ?? channel)?.id ?? null)
+                    : null,
+                switchChain: formattedSwitchChain,
+                success: requestSuccess,
+                error: errorMessage,
+                apiUsage: finalUsage
+            }
+            if (typeof onRouteTrace === 'function') {
+                try {
+                    void Promise.resolve(
+                        onRouteTrace({
+                            ...routeStats,
+                            responseText,
+                            switchChain: formattedSwitchChain?.slice() ?? null
+                        })
+                    ).catch(() => {})
+                } catch {
+                    // 统计观察器失败不影响聊天或投递。
+                }
+            }
+
             // 委托器已统一 startRequest/endRequest；此处仅补充渠道使用统计
             if (channel) {
                 if (finalUsage) {
@@ -1438,45 +1486,16 @@ export class ChatService {
 
             // 记录统计（使用统一入口）
             try {
-                // 使用实际追踪的渠道信息（优先于 debugInfo，因为 debugInfo 仅在 debugMode=true 时有值）
-                const usedChannelForStats = actualUsedChannel || channel
-                const keyInfo = usedChannelForStats?.lastUsedKey || channel?.lastUsedKey || {}
                 const requestDuration = Date.now() - requestStartTime
-                const responseText =
-                    finalResponse
-                        ?.filter(c => c.type === 'text')
-                        .map(c => c.text)
-                        .join('') || ''
-                const requestSuccess = !!finalResponse?.length
-
-                // 格式化 switchChain 为可读格式
-                const formattedSwitchChain =
-                    actualSwitchChain.length > 1
-                        ? actualSwitchChain.map(s => {
-                              if (s.type === 'init') return `初始: ${s.channel}`
-                              if (s.type === 'key')
-                                  return `Key切换: ${s.channel} #${s.fromKey}->#${s.toKey} (${s.reason})`
-                              if (s.type === 'channel') return `渠道切换: ${s.from}->${s.to} (${s.reason})`
-                              if (s.type === 'retry') return `重试: ${s.channel} #${s.attempt} (${s.reason})`
-                              if (s.type === 'fallback') return `备选模型: ${s.model} @ ${s.channel} (${s.reason})`
-                              if (s.type === 'exhausted')
-                                  return `渠道耗尽: ${s.model} (${s.channelsTried}/${s.totalChannels})`
-                              return JSON.stringify(s)
-                          })
-                        : null
 
                 if (!skipStats)
                     await statsService.recordApiCall({
-                        channelId: usedChannelForStats?.id || `no-channel-${llmModel}`,
-                        channelName: usedChannelForStats?.name || `无渠道(${llmModel})`,
-                        model: actualUsedModel || llmModel,
-                        reportedModel: upstreamReportedModel,
-                        keyIndex: keyInfo.keyIndex ?? -1,
+                        ...routeStats,
+                        channelId: routeStats.channelId || `no-channel-${llmModel}`,
+                        channelName: routeStats.channelName || `无渠道(${llmModel})`,
                         keyName: keyInfo.keyName || '',
                         strategy: keyInfo.strategy || '',
                         duration: requestDuration,
-                        success: requestSuccess,
-                        error: !requestSuccess ? lastError?.message || lastError?.toString() || '未知错误' : null,
                         source,
                         userId,
                         groupId: groupId || null,
@@ -1496,7 +1515,7 @@ export class ChatService {
                                 isOrdinaryGroupChat && transientContextMessages.length > 0
                                     ? messages.filter(msg => !transientContextMessages.includes(msg))
                                     : messages,
-                            model: actualUsedModel || llmModel,
+                            model: routeStats.effectiveModel || routeStats.model || actualUsedModel || llmModel,
                             tools: hasTools
                                 ? client.tools.map(t => ({
                                       name: t.name,
@@ -1510,7 +1529,7 @@ export class ChatService {
                         },
                         response: !requestSuccess
                             ? {
-                                  error: lastError?.message || lastError?.toString() || '未知错误',
+                                  error: errorMessage,
                                   code: lastError?.code || lastError?.status || null,
                                   type: lastError?.type || lastError?.name || null,
                                   contents: finalResponse

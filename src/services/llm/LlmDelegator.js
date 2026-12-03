@@ -20,12 +20,15 @@
  *    检查、禁止渠道切换、忽略备选模型，仅在该渠道内按重试预算重试，避免测到别的渠道。
  */
 
+import { setTimeout as sleep } from 'node:timers/promises'
+import { inspectProviderRequest } from '../../core/adapters/providerAttempt.js'
 import { chatLogger } from '../../core/utils/logger.js'
 import { LlmService } from './LlmService.js'
 import { channelManager } from './ChannelManager.js'
 import { computeDelay, classifyRetryError, expectRetryable, pickChannelRetryPolicy } from './BackoffPolicy.js'
-import { PromptCacheService } from './PromptCacheService.js'
+import { startModelPassBudget } from './ModelPassBudget.js'
 import { projectLogError } from '../stats/LogMetadata.js'
+import { PromptCacheService } from './PromptCacheService.js'
 import config from '../../../config/config.js'
 import { channelDisplayHealthStore } from '../health/channelDisplayHealth.js'
 import { getChannelConfigSignature, isRealDelegateSuccessSource } from '../health/ChannelDisplayHealthStore.js'
@@ -35,6 +38,26 @@ const logger = chatLogger
 
 /** 模型不匹配专用错误标识：与普通 API 错误区分，不重试直接换渠道 */
 const MODEL_MISMATCH = 'LLM_DELEGATOR_MODEL_MISMATCH'
+const routeChannelLabel = channel => channel?.name || channel?.id || null
+const routeChannelRef = channel => (channel ? { id: channel.id, name: channel.name } : null)
+const traceErrorCategory = error => {
+    if (error?.code === MODEL_MISMATCH) return 'model-mismatch'
+    const message = typeof error === 'string' ? error : error?.message
+    return typeof message === 'string' ? classifyRetryError(message).type : 'unknown'
+}
+const hasTraceReply = result => {
+    try {
+        return (
+            hasTextContent(result) ||
+            Boolean(
+                result?.contents?.some(c => c.type !== 'text' && c.type !== 'reasoning') || result?.toolCallLogs?.length
+            )
+        )
+    } catch {
+        // 路由展示不重新验证、也不改变旧客户端的返回契约。
+        return false
+    }
+}
 
 // History selection can omit either side of a tool exchange. Keep only pairs within the selected window.
 function pairDirectStreamHistory(history) {
@@ -115,7 +138,14 @@ export function channelSupportsModel(channel, model) {
  */
 export async function buildClientForChannel(channel, baseOptions = {}, requestMeta = {}) {
     try {
-        const keyInfo = channelManager.getChannelKey(channel)
+        const index = requestMeta.keyIndex
+        const selected = index >= 0 ? channel.apiKeys?.[index] : null
+        const keyInfo = selected
+            ? { key: typeof selected === 'string' ? selected : selected.key, keyIndex: index }
+            : index === -1
+              ? { key: channel.apiKey, keyIndex: -1 }
+              : channelManager.getChannelKey(channel)
+        if (index !== undefined && !keyInfo.key) return { client: null, keyIndex: keyInfo.keyIndex }
         const clientOptions = {
             ...baseOptions,
             apiKey: keyInfo.key,
@@ -254,6 +284,8 @@ function hasTextContent(response) {
  * @param {boolean} [params.testMode=false] - 测试模式：跳过退避等待
  * @param {boolean} [params.lockChannel=false] - 锁定初始渠道（渠道健康检查/连通性测试专用）：
  *   跳过渠道模型过滤检查、禁止切换渠道与切换模型、仅锁定渠道内切 Key 与原地重试
+ * @param {Function} [params.onRouteTrace] - 结算观察器；只反映委托路由，不代表实际 HTTP 出站
+ * @param {number} [params.modelPassDeadline] - performance.now() 时间基准的总截止时刻；为可用的备选保留时间
  * @returns {Promise<Object>} 委托结果（response/usage/usedModel/usedChannel/switchChain/retryStats 等）
  */
 export async function delegateRequest(params) {
@@ -276,8 +308,15 @@ export async function delegateRequest(params) {
         source = 'delegate',
         isBym = false,
         testMode = false,
-        lockChannel = false
+        lockChannel = false,
+        fallbackModels: explicitFallbackModels,
+        signal: requestSignal,
+        modelPassDeadline,
+        onProviderAttempt,
+        onRouteTrace
     } = params
+    // Model passes are sequential; a cancelled adapter must settle before this changes again.
+    let signal = requestSignal
 
     const sensitive = Array.isArray(requestOptions.historyUserContent)
     // 原始异常只用于当前尝试的分类；不要把 provider 回显交给日志、渠道或上层。
@@ -290,9 +329,6 @@ export async function delegateRequest(params) {
         })
     }
     const testObserver = lockChannel ? modelTestObserver : null
-    await channelManager.init()
-    if (testObserver?.shouldCancelBeforeSend?.()) return null
-
     // 调用方未显式给模型时，从请求选项/初始客户端渠道信息兜底
     // （如测试进程 config 为空、总结入口只传 requestOptions 的场景）
     let resolvedInitialModel = initialModel
@@ -301,9 +337,65 @@ export async function delegateRequest(params) {
             requestOptions?.model || initialClient?._channelInfo?.model || initialChannel?.models?.[0] || null
     }
 
+    // 选择过的路由与最后进入适配器的路由分开；构造失败也不算出站。
+    const switchChain = [{ type: 'init', channel: routeChannelLabel(initialChannel), model: resolvedInitialModel }]
+    let target = { channel: initialChannel, model: resolvedInitialModel }
+    let lastAdapterRoute
+    let routeFailureReason
+    let routeReportedModel = null
+    let settledWithResponse = false
+    let channelSwitched = false
+    let keyRotationReason
+    const publishRoute = () => {
+        switchChain.push({
+            type: settledWithResponse ? 'success' : 'failure',
+            channel: routeChannelLabel(target.channel),
+            model: target.effectiveModel || target.model,
+            ...(!settledWithResponse && { reason: signal?.aborted ? 'aborted' : routeFailureReason || 'unknown' })
+        })
+        if (typeof onRouteTrace !== 'function') return
+        const usedChannel = routeChannelRef(lastAdapterRoute?.channel)
+        try {
+            void Promise.resolve(
+                onRouteTrace({
+                    switchChain: switchChain.map(step => ({ ...step })),
+                    initialChannel: routeChannelRef(initialChannel),
+                    usedChannel,
+                    usedModel: lastAdapterRoute?.model ?? resolvedInitialModel,
+                    effectiveModel: lastAdapterRoute?.effectiveModel ?? null,
+                    reportedModel: routeReportedModel,
+                    keyIndex: lastAdapterRoute?.keyIndex,
+                    fallbackUsed: Boolean(lastAdapterRoute?.fallbackUsed),
+                    channelSwitched:
+                        channelSwitched ||
+                        Boolean(initialChannel && usedChannel && initialChannel.id !== usedChannel.id),
+                    // 这里只数实际排入下一轮的同渠道重试；Key/渠道/模型切换单独展示。
+                    totalRetryCount: switchChain.filter(
+                        step => step.type === 'retry' || (step.type === 'key' && step.fromKey === step.toKey)
+                    ).length
+                })
+            ).catch(() => {})
+        } catch {
+            // 结算观察器不能覆盖业务结果或错误，也不能触发重发。
+        }
+    }
+    try {
+        signal?.throwIfAborted()
+        await channelManager.init()
+        signal?.throwIfAborted()
+    } catch (error) {
+        routeFailureReason = traceErrorCategory(error)
+        publishRoute()
+        throw error
+    }
+    if (testObserver?.shouldCancelBeforeSend?.()) return null
+
     const fallbackConfig = config.get('llm.fallback') || {}
-    const fallbackEnabled = fallbackConfig.enabled !== false
-    const fallbackModels = fallbackConfig.models || []
+    const fallbackModels = Array.isArray(explicitFallbackModels)
+        ? explicitFallbackModels
+        : fallbackConfig.enabled === false
+          ? []
+          : fallbackConfig.models || []
     const maxRetries = fallbackConfig.maxRetries || 3
     const retryDelay = fallbackConfig.retryDelay || 500
     const notifyOnFallback = fallbackConfig.notifyOnFallback
@@ -315,11 +407,10 @@ export async function delegateRequest(params) {
 
     const modelsToTry = [
         resolvedInitialModel ?? initialModel,
-        ...fallbackModels.filter(m => m && m !== (resolvedInitialModel ?? initialModel))
+        ...new Set(fallbackModels.filter(m => m && m !== (resolvedInitialModel ?? initialModel)))
     ]
 
     // 审计追踪
-    const switchChain = []
     const retryStats = {
         totalAttempts: 0,
         channelsTriedForMainModel: new Set(),
@@ -337,13 +428,122 @@ export async function delegateRequest(params) {
     let usedModel = resolvedInitialModel ?? initialModel
     let usedChannel = null
     let fallbackUsed = false
-    let channelSwitched = false
     let totalRetryCount = 0
     let lastError = null
     let noResponseError = null
     let upstreamReportedModel = null
     let allToolLogs = []
     const emptyBymDirectStream = Symbol('emptyBymDirectStream')
+    let providerAttemptCount = 0
+    let previousProviderChannel
+    let previousProviderKey
+    let providerAuditWrites
+
+    const sendMessage = async (client, options, { channel, model, isMainModel, keyRotationReason }) => {
+        signal?.throwIfAborted()
+        if (!onProviderAttempt) return client.sendMessage(userMessage, signal ? { ...options, signal } : options)
+
+        let sent
+        let result
+        let failure
+        let inspectTransport
+        let transportAborted
+        const providerAttempt = {
+            signal,
+            start(metadata, headers, body, isAborted) {
+                inspectTransport = inspectProviderRequest(headers, body, channel, [userMessage, options.systemOverride])
+                transportAborted = isAborted
+                sent = {
+                    ...metadata,
+                    startedAt: Date.now(),
+                    attempt: ++providerAttemptCount,
+                    channelSwitched: previousProviderChannel !== undefined && previousProviderChannel !== channel?.id,
+                    previousChannelId: previousProviderChannel
+                }
+                previousProviderChannel = channel?.id
+            },
+            metadata(update) {
+                if (sent) Object.assign(sent, update)
+            }
+        }
+        try {
+            result = await client.sendMessage(userMessage, { ...options, signal, providerAttempt })
+            signal?.throwIfAborted()
+            if (transportAborted?.()) throw new DOMException('Provider request timed out', 'TimeoutError')
+            return result
+        } catch (error) {
+            failure = error
+            throw error
+        } finally {
+            if (sent) {
+                const aborted = Boolean(signal?.aborted || transportAborted())
+                const success = !aborted && !failure && hasTextContent(result)
+                const error = success
+                    ? null
+                    : aborted
+                      ? 'timeout'
+                      : failure
+                        ? classifyRetryError(failure).type
+                        : 'empty_response'
+                const { keyIndex, effectiveModel, reportedModel, requestId, usage } = inspectTransport(
+                    sent,
+                    result?.contents
+                )
+                const channelName = routeChannelLabel(channel) || client._channelInfo?.name
+                if (
+                    keyRotationReason &&
+                    !sent.channelSwitched &&
+                    Number.isInteger(previousProviderKey) &&
+                    previousProviderKey >= 0 &&
+                    Number.isInteger(keyIndex) &&
+                    keyIndex >= 0
+                ) {
+                    switchChain.push({
+                        type: 'key',
+                        channel: channelName,
+                        fromKey: previousProviderKey + 1,
+                        toKey: keyIndex + 1,
+                        reason: keyRotationReason
+                    })
+                }
+                previousProviderKey = keyIndex
+                const entry = {
+                    attempt: sent.attempt,
+                    channelSwitched: sent.channelSwitched,
+                    previousChannelId: sent.previousChannelId,
+                    stream: sent.stream === true,
+                    status: sent.status,
+                    channelId: channel?.id || client._channelInfo?.id,
+                    channelName: channel?.name || client._channelInfo?.name,
+                    requestedModel: resolvedInitialModel,
+                    model,
+                    keyIndex,
+                    effectiveModel,
+                    reportedModel,
+                    requestId,
+                    usage,
+                    fallbackUsed: !isMainModel,
+                    duration: Date.now() - sent.startedAt,
+                    aborted,
+                    success,
+                    error,
+                    switchChain: [
+                        ...switchChain.map(step => ({ ...step })),
+                        {
+                            type: success ? 'success' : 'failure',
+                            channel: channelName,
+                            model: effectiveModel || model,
+                            reason: error
+                        }
+                    ]
+                }
+                // Keep attempt rows ordered, without consuming the current model's retry budget on Redis IO.
+                providerAuditWrites = (providerAuditWrites || Promise.resolve())
+                    .then(() => onProviderAttempt(entry))
+                    .catch(() => logger.debug(`[LlmDelegator] ${source} 尝试统计写入失败`))
+            }
+        }
+    }
 
     /**
      * 记录某渠道本次请求已尝试的 Key 索引（防多 Key 循环重复计费）
@@ -381,6 +581,7 @@ export async function delegateRequest(params) {
      * @returns {Promise<void>}
      */
     const waitBackoff = async (attempt, channel) => {
+        signal?.throwIfAborted()
         const retryPolicy = pickChannelRetryPolicy(channel, retryDelay, fallbackBackoff)
         const delay = computeDelay(attempt, {
             backoff: retryPolicy.backoff,
@@ -390,7 +591,12 @@ export async function delegateRequest(params) {
         })
         logger.debug(`[LlmDelegator] ${source} 退避 ${delay}ms (${retryPolicy.backoff})`)
         if (!testMode && delay > 0) {
-            await new Promise(resolve => setTimeout(resolve, delay))
+            try {
+                await sleep(delay, undefined, { signal })
+            } catch (error) {
+                signal?.throwIfAborted()
+                throw error
+            }
         }
     }
 
@@ -424,13 +630,7 @@ export async function delegateRequest(params) {
         logger.info(
             `[LlmDelegator] ${source} ${reason}后切换Key: ${channel.name} Key#${currentKeyIndex + 1} -> Key#${nextKey.keyIndex + 1}`
         )
-        switchChain.push({
-            type: 'key',
-            channel: channel.name,
-            fromKey: currentKeyIndex + 1,
-            toKey: nextKey.keyIndex + 1,
-            reason
-        })
+        keyRotationReason = reason
         retryStats.keySwitchCount++
         markKeyTried(channel.id, nextKey.keyIndex)
         return { keyIndex: nextKey.keyIndex }
@@ -451,10 +651,16 @@ export async function delegateRequest(params) {
             .filter(ch => ch.id !== channel?.id)
             .filter(ch => !triedSet.has(ch.id))
             .filter(ch => channelSupportsModel(ch, model))
+            .filter(ch => !onProviderAttempt || channelManager.peekUsableChannelKey(ch))
         if (candidates.length === 0) return null
         const altChannel = candidates[0]
         logger.info(`[LlmDelegator] ${source} ${reason}后切换渠道: ${channel?.name} -> ${altChannel.name}`)
-        switchChain.push({ type: 'channel', from: channel?.name, to: altChannel.name, reason })
+        switchChain.push({
+            type: 'channel',
+            from: routeChannelLabel(channel),
+            to: routeChannelLabel(altChannel),
+            reason
+        })
         triedSet.add(altChannel.id)
         // 全局统计口径保留（主模型耗尽判定与审计报表读取该集合）
         retryStats.channelsTriedForMainModel.add(altChannel.id)
@@ -471,6 +677,7 @@ export async function delegateRequest(params) {
      * @returns {Promise<boolean|symbol|null>} 成败、BYM 直接流式无正文或取消
      */
     const runModelPass = async (model, isMainModel) => {
+        signal?.throwIfAborted()
         // 渠道切换仅主模型可用（维持原 ChatService 语义：备选模型只切 Key + 原地重试）
         // lockChannel 场景渠道切换恒无效：健康检查/连通性测试只测锁定渠道
         // 切换候选集按模型迭代隔离（runModelPass 每次新建）：每个模型的重试链独立循环其支持渠道
@@ -504,25 +711,62 @@ export async function delegateRequest(params) {
                 return null
             }
         }
+        target = { channel: null, model }
+        routeFailureReason = undefined
+        keyRotationReason = undefined
+        const fallbackStep = !isMainModel ? { type: 'fallback', channel: null, model } : null
+        if (fallbackStep) switchChain.push(fallbackStep)
         if (isMainModel && initialChannel) {
             currentChannel = initialChannel
             currentClient = initialClient
             if (currentClient) clientChannelSignature = captureChannelSignature(currentChannel)
-            currentKeyIndex = clientBaseOptions?.keyIndex ?? initialClient?.options?.keyIndex ?? -1
+            currentKeyIndex =
+                clientBaseOptions?.keyIndex ??
+                initialClient?.options?.keyIndex ??
+                (onProviderAttempt ? initialClient?._channelInfo?.keyIndex : undefined) ??
+                -1
         } else if (lockChannel) {
             currentChannel = null
         } else {
             const resolved = resolveChannelForModel ? await resolveChannelForModel(model) : null
-            currentChannel = resolved || channelManager.getBestChannel(model)
+            signal?.throwIfAborted()
+            currentChannel =
+                resolved ||
+                (onProviderAttempt
+                    ? channelManager.getBestChannel(model, { requireUsableKey: true })
+                    : channelManager.getBestChannel(model))
         }
+
+        target.channel = currentChannel
+        if (fallbackStep) fallbackStep.channel = routeChannelLabel(currentChannel)
 
         if (!currentChannel) {
             // 无任何渠道可用且调用方直接提供了可发送客户端（mock/外部客户端，未归属渠道）：
             // 委托器统一收口发送一次——无渠道/Key/模型切换语义，但保证所有 LLM 请求都经委托器
-            if (!lockChannel && initialClient && typeof initialClient.sendMessage === 'function') {
+            if (
+                !lockChannel &&
+                (!onProviderAttempt || isMainModel) &&
+                initialClient &&
+                typeof initialClient.sendMessage === 'function'
+            ) {
                 logger.debug(`[LlmDelegator] ${source} 无渠道归属客户端，委托器收口直发: model=${model}`)
                 const privateOptions = { ...requestOptions }
-                const result = await initialClient.sendMessage(userMessage, privateOptions)
+                // 兼容入口复用原请求选项，不保证按候选模型发出。
+                const effectiveModel =
+                    privateOptions.model || initialClient?._channelInfo?.model || resolvedInitialModel
+                target = { channel: initialChannel, model: resolvedInitialModel, effectiveModel }
+                lastAdapterRoute = {
+                    ...target,
+                    keyIndex: clientBaseOptions?.keyIndex ?? initialClient?.options?.keyIndex
+                }
+                routeReportedModel = null
+                switchChain.push({
+                    type: 'unmanaged',
+                    channel: routeChannelLabel(initialChannel),
+                    model: effectiveModel
+                })
+                const result = await sendMessage(initialClient, privateOptions, { model, isMainModel })
+                routeReportedModel = result?.model || null
                 if (result?.model) {
                     upstreamReportedModel = result.model
                 }
@@ -531,9 +775,9 @@ export async function delegateRequest(params) {
                 response = result
                 finalUsage = result?.usage || {}
                 allToolLogs = result?.toolCallLogs || []
-                switchChain.push({ type: 'unmanaged', model })
                 return true
             }
+            routeFailureReason = 'no-channel'
             lastError = new Error(lockChannel ? '未找到被测试的锁定渠道' : `未找到支持模型 ${model} 的可用渠道`)
             logger.warn(`[LlmDelegator] ${source} ${lastError.message}`)
             return false
@@ -551,6 +795,7 @@ export async function delegateRequest(params) {
             const replacement = await trySwitchChannel(currentChannel, model, 'model-mismatch')
             if (!replacement) {
                 lastError = modelMismatchError(currentChannel.name)
+                routeFailureReason = 'model-mismatch'
                 logger.warn(
                     `[LlmDelegator] ${source} 首选渠道 ${currentChannel.name} 不支持模型 ${model}，且无其他支持渠道`
                 )
@@ -564,7 +809,7 @@ export async function delegateRequest(params) {
             currentClient = null
         }
 
-        if (currentKeyIndex < 0) {
+        if (currentKeyIndex < 0 && !(onProviderAttempt && currentClient)) {
             const keyInfo = channelManager.getChannelKey(currentChannel)
             currentKeyIndex = keyInfo.keyIndex
         }
@@ -576,24 +821,37 @@ export async function delegateRequest(params) {
         // 的重试链在其自己筛选出的渠道集合上独立运转（用户口径：主模型重试 n 次 →
         // 回落模型1 按模型筛渠道重试 → 回落模型2 按模型筛渠道重试）
         const retryBudget = maxRetries
+        const traceRetry = (attempt, reason) => {
+            switchChain.push({ type: 'retry', channel: routeChannelLabel(currentChannel), attempt, reason })
+        }
+        // 单独跟踪客户端实际拿到的 Key，不改变原路由选 Key 的方式。
+        let routeKeyIndex = currentKeyIndex
 
         while (retryCount <= retryBudget) {
+            signal?.throwIfAborted()
             if (testObserver?.shouldCancelBeforeSend?.()) return null
             retryStats.totalAttempts++
             let turnEffectsStarted = false
+            target = { channel: currentChannel, model }
             try {
                 if (!lockChannel && channelRegistered && !channelSupportsModel(currentChannel, model)) {
                     throw modelMismatchError(currentChannel.name)
                 }
                 if (!currentClient) {
                     clientChannelSignature = captureChannelSignature(currentChannel)
-                    const built = clientFactory
-                        ? await clientFactory(currentChannel, clientBaseOptions, { model })
-                        : await buildClientForChannel(currentChannel, clientBaseOptions, { model })
+                    const requestMeta = onProviderAttempt ? { model, keyIndex: currentKeyIndex } : { model }
+                    const built = await (clientFactory || buildClientForChannel)(
+                        currentChannel,
+                        clientBaseOptions,
+                        requestMeta
+                    )
+                    signal?.throwIfAborted()
                     if (!built.client) {
                         throw new Error(`渠道 ${currentChannel.name} 客户端构造失败`)
                     }
                     currentClient = built.client
+                    routeKeyIndex = built.keyIndex ?? currentKeyIndex
+                    if (onProviderAttempt && Number.isInteger(built.keyIndex)) currentKeyIndex = built.keyIndex
                     if (testObserver) {
                         const { keyIndex, keyName, strategy } = built
                         builtKeyInfo = { keyIndex, keyName, strategy }
@@ -615,6 +873,7 @@ export async function delegateRequest(params) {
                 const finalOptions = {
                     ...requestOptions,
                     ...thinkingPatch,
+                    ...(signal ? { signal } : {}),
                     model: resolveActualModel(currentChannel, model),
                     ...(promptState?.systemPrompt !== undefined ? { systemOverride: promptState.systemPrompt } : {}),
                     ...(promptState?.systemPromptConfig !== undefined
@@ -631,6 +890,7 @@ export async function delegateRequest(params) {
                 logger.debug(
                     `[LlmDelegator] ${source} 发送: channel=${currentChannel.name}, model=${finalOptions.model}, key=${currentKeyIndex}`
                 )
+                signal?.throwIfAborted()
                 if (testObserver?.shouldCancelBeforeSend?.()) return null
                 testObserver?.onSend?.(builtKeyInfo)
                 const isRegularOpenAIStream =
@@ -648,6 +908,27 @@ export async function delegateRequest(params) {
                         finalOptions.tool_choice ?? finalOptions.toolChoice ?? currentClient.options?.toolChoice
                     )?.type !== 'none'
                 const useStream = Boolean(finalOptions?.stream) && typeof currentClient.streamMessage === 'function'
+                target.effectiveModel = finalOptions.model
+                const previousKeyIndex = lastAdapterRoute?.keyIndex
+                if (
+                    keyRotationReason &&
+                    !onProviderAttempt &&
+                    lastAdapterRoute?.channel?.id === currentChannel.id &&
+                    Number.isInteger(previousKeyIndex) &&
+                    Number.isInteger(routeKeyIndex)
+                ) {
+                    switchChain.push({
+                        type: 'key',
+                        channel: routeChannelLabel(currentChannel),
+                        fromKey: previousKeyIndex + 1,
+                        toKey: routeKeyIndex + 1,
+                        reason: keyRotationReason
+                    })
+                }
+                const dispatchedKeyRotation = keyRotationReason
+                keyRotationReason = undefined
+                lastAdapterRoute = { ...target, keyIndex: routeKeyIndex, fallbackUsed: !isMainModel }
+                routeReportedModel = null
                 let result
                 if (useStream && !useToolLoop) {
                     const currentMessages = Array.isArray(userMessage) ? userMessage : [userMessage]
@@ -709,15 +990,23 @@ export async function delegateRequest(params) {
                             turnEffectsStarted = true
                         }
                     }
-                    result = await currentClient.sendMessage(userMessage, finalOptions)
+                    result = await sendMessage(currentClient, finalOptions, {
+                        channel: currentChannel,
+                        model,
+                        isMainModel,
+                        keyRotationReason: dispatchedKeyRotation
+                    })
                 }
+                signal?.throwIfAborted()
                 testObserver?.onResponse?.(result?.model, result?.usage)
+                routeReportedModel = result?.model || null
                 if (result?.model) {
                     upstreamReportedModel = result.model
                 }
 
                 const hasToolCalls = result?.toolCallLogs?.length > 0
-                if (isUsableResponse(result, isRegularOpenAIStream)) {
+                const hasAnyContent = onProviderAttempt ? hasTextContent(result) : isUsableResponse(result, isRegularOpenAIStream)
+                if (result && hasAnyContent) {
                     if (
                         !isRegularOpenAIStream &&
                         !hasToolCalls &&
@@ -729,6 +1018,7 @@ export async function delegateRequest(params) {
                         emptyRetryCount++
                         logger.warn(`[LlmDelegator] ${source} 模型 ${model} 返回空文本，重试第${emptyRetryCount}次...`)
                         await waitBackoff(emptyRetryCount, currentChannel)
+                        traceRetry(emptyRetryCount, 'empty')
                         continue
                     }
                     // 成功
@@ -737,7 +1027,6 @@ export async function delegateRequest(params) {
                     response = result
                     finalUsage = result.usage || {}
                     allToolLogs = result.toolCallLogs || []
-                    switchChain.push({ type: 'success', channel: currentChannel.name, model })
                     if (!isMainModel) {
                         fallbackUsed = true
                         logger.info(`[LlmDelegator] ${source} 使用备选模型成功: ${model}`)
@@ -762,12 +1051,15 @@ export async function delegateRequest(params) {
                     return true
                 }
 
+                routeFailureReason = 'empty'
+
                 // 空响应：先原地退避，再切 Key → 切渠道 → 渠道连续失败强制切换 → 原地重试
                 bumpStreak(currentChannel)
                 emptyRetryCount++
                 if (emptyRetryCount <= emptyRetries) {
                     logger.warn(`[LlmDelegator] ${source} 模型 ${model} 返回空响应，重试第${emptyRetryCount}次...`)
                     await waitBackoff(emptyRetryCount, currentChannel)
+                    traceRetry(emptyRetryCount, 'empty')
                     continue
                 }
 
@@ -819,22 +1111,19 @@ export async function delegateRequest(params) {
                     logger.info(
                         `[LlmDelegator] ${source} 空响应，无可切换选项，延迟后重试 (${retryCount}/${retryBudget})`
                     )
-                    switchChain.push({
-                        type: 'retry',
-                        channel: currentChannel?.name,
-                        reason: 'empty',
-                        attempt: retryCount
-                    })
                     await waitBackoff(retryCount, currentChannel)
+                    traceRetry(retryCount, 'empty')
                     emptyRetryCount = 0
                     continue
                 }
                 if (isBym && useStream) return emptyBymDirectStream
                 break
             } catch (error) {
+                signal?.throwIfAborted()
                 if (testObserver?.shouldCancelBeforeSend?.()) return null
                 const errorType = error.code === MODEL_MISMATCH ? 'model-mismatch' : classifyRetryError(error).type
-                lastError = sensitive ? safeError(error, errorType) : error
+                routeFailureReason = errorType
+                lastError = sensitive || onProviderAttempt ? safeError(error, errorType) : error
                 const errorMsg = lastError.message || ''
 
                 if (error.code !== MODEL_MISMATCH) {
@@ -913,13 +1202,8 @@ export async function delegateRequest(params) {
                     logger.info(
                         `[LlmDelegator] ${source} 无可切换选项，${errorType}后重试 (${retryCount}/${retryBudget})`
                     )
-                    switchChain.push({
-                        type: 'retry',
-                        channel: currentChannel?.name,
-                        reason: errorType,
-                        attempt: retryCount
-                    })
                     await waitBackoff(retryCount, currentChannel)
+                    traceRetry(retryCount, errorType)
                 }
             }
         }
@@ -928,31 +1212,64 @@ export async function delegateRequest(params) {
     }
 
     let modelPassResult
+    let cancelledBeforeSend = false
+    let mainModelBudgetExpired = false
     try {
-        switchChain.push({ type: 'init', channel: initialChannel?.name || initialChannel?.id || 'unknown' })
-
         // lockChannel：只允许初始模型一轮（忽略备选模型，不得切换模型）
         const passCount = lockChannel ? 1 : modelsToTry.length
         for (let modelIndex = 0; modelIndex < passCount; modelIndex++) {
             const model = modelsToTry[modelIndex]
             const isMainModel = modelIndex === 0
 
-            if (!isMainModel && retryStats.mainModelExhausted !== true) {
+            if (!isMainModel && !retryStats.mainModelExhausted && !mainModelBudgetExpired) {
                 logger.debug(`[LlmDelegator] ${source} 主模型渠道未耗尽，跳过备选模型 ${model}`)
                 continue
             }
 
-            modelPassResult = await runModelPass(model, isMainModel)
-            if (modelPassResult === null) return null
-            if (modelPassResult === true) break
+            const laterRoutableModels = Number.isFinite(modelPassDeadline)
+                ? modelsToTry.slice(modelIndex + 1, passCount).filter(candidate => {
+                      return channelManager.getBestChannel(candidate, { requireUsableKey: true })
+                  }).length
+                : 0
+            const budget =
+                laterRoutableModels > 0
+                    ? startModelPassBudget(requestSignal, modelPassDeadline, laterRoutableModels)
+                    : null
+            signal = budget?.signal ?? requestSignal
+            try {
+                modelPassResult = await runModelPass(model, isMainModel)
+            } catch (error) {
+                if (!budget?.expired() || requestSignal?.aborted) throw error
+                routeFailureReason = 'timeout'
+                lastError = safeError(error, 'timeout')
+                switchChain.push({ type: 'model-timeout', model })
+                if (isMainModel) mainModelBudgetExpired = true
+            } finally {
+                budget?.dispose()
+                signal = requestSignal
+            }
+            if (modelPassResult === null) {
+                cancelledBeforeSend = true
+                return null
+            }
+            if (modelPassResult === true) {
+                settledWithResponse = hasTraceReply(response)
+                if (!settledWithResponse) routeFailureReason = 'empty'
+                break
+            }
 
             if (!response && !lastError) {
                 lastError = noResponseError = new Error(`模型 ${model} 无有效响应`)
             }
 
             // 主模型渠道耗尽判定：为后续备选模型启用标记
-            if (isMainModel && !response) {
-                const allChannelsForMainModel = channelManager.getAvailableChannels(model) || []
+            if (isMainModel && !response && !mainModelBudgetExpired) {
+                let allChannelsForMainModel = channelManager.getAvailableChannels(model) || []
+                if (onProviderAttempt) {
+                    allChannelsForMainModel = allChannelsForMainModel.filter(channel =>
+                        channelManager.peekUsableChannelKey(channel)
+                    )
+                }
                 const triedAllChannels =
                     allChannelsForMainModel.length === 0 ||
                     allChannelsForMainModel.every(ch => retryStats.channelsTriedForMainModel.has(ch.id))
@@ -970,14 +1287,15 @@ export async function delegateRequest(params) {
                 }
             }
 
-            if (!fallbackEnabled) break
         }
     } catch (error) {
-        throw sensitive ? safeError(error, classifyRetryError(error).type) : error
+        routeFailureReason ||= traceErrorCategory(error)
+        throw sensitive || onProviderAttempt ? safeError(error, classifyRetryError(error).type) : error
     } finally {
         for (const channelId of startedChannels) {
             channelManager.endRequest(channelId)
         }
+        if (!cancelledBeforeSend) publishRoute()
     }
 
     // 仅最终一轮的 BYM 直接流式空响应可返回给调用方；真实异常始终优先抛出。

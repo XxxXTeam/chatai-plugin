@@ -294,6 +294,9 @@ class MemorySummarizer {
                   : undefined
         return LlmService.getChatClient({
             model,
+            preferRankedChannel: true,
+            preserveRequestedModel: true,
+            trackSelectedKey: true,
             ...(resolvedOptions.groupId !== null &&
             resolvedOptions.groupId !== undefined &&
             resolvedOptions.groupId !== ''
@@ -467,7 +470,7 @@ class MemorySummarizer {
 
             const prompt = SUMMARY_PROMPT.replace('{categoryLabel}', categoryLabel).replace('{memories}', memoriesText)
 
-            const response = await this.callLLM(prompt, llmClient)
+            const response = await this.callLLM(prompt, llmClient, { userId, groupId })
 
             if (!response || response.trim() === '') {
                 logger.warn(`[MemorySummarizer] 分类 ${category} 总结失败，保留原始记忆: LLM 返回空响应`)
@@ -533,7 +536,10 @@ class MemorySummarizer {
                 .replace('{newMemory}', newMemory.content)
                 .replace('{newTime}', this.formatTime(newMemory.updatedAt))
 
-            const response = await this.callLLM(prompt)
+            const response = await this.callLLM(prompt, this.llmClient, {
+                userId: newMemory.userId ?? oldMemory.userId,
+                groupId: newMemory.groupId ?? oldMemory.groupId
+            })
 
             if (!response || response.trim() === '') {
                 return newMemory
@@ -657,8 +663,10 @@ class MemorySummarizer {
     /**
      * 调用 LLM（使用共享辅助函数）
      */
-    async callLLM(prompt, llmClient = this.llmClient) {
+    async callLLM(prompt, llmClient = this.llmClient, scope = {}) {
         return callMemoryLLM(llmClient, prompt, {
+            ...scope,
+            model: llmClient?._channelInfo?.model || config.get('memory.model'),
             maxTokens: 800,
             temperature: 0.3,
             caller: 'MemorySummarizer'

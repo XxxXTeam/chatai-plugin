@@ -18,6 +18,12 @@ import { requestTemplateService } from '../../../services/proxy/RequestTemplateS
 import { traceBymResponsesPayload } from '../../../services/llm/BymPromptCacheTrace.js'
 import { statsService } from '../../../services/stats/StatsService.js'
 import { attachToolMetadata, mergeToolDefinitions, normalizeToolChoice, resolveToolChoice } from '../tooling.js'
+import {
+    ENFORCE_MEMORY_OUTPUT_LIMIT,
+    observeProviderFetch,
+    projectProviderUsage,
+    providerRequestOptions
+} from '../providerAttempt.js'
 
 /**
  * 未指定模型且全局默认模型也为空时的兜底模型
@@ -55,6 +61,50 @@ const RESPONSES_EXTRA_PARAM_KEYS = [
 ]
 const OPENAI_REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh'])
 const RESPONSES_EXECUTABLE_ITEM_TYPES = new Set(['function_call', 'custom_tool_call', 'local_shell_call', 'shell_call'])
+const MEMORY_ISOLATED_FIELDS = new Set([
+    'messages',
+    'input',
+    'functions',
+    'function_call',
+    'tools',
+    'tool_choice',
+    'parallel_tool_calls',
+    'max_tool_calls',
+    'previous_response_id',
+    'previousResponseId',
+    'conversation',
+    'conversation_id',
+    'store',
+    'storeResponse',
+    'background',
+    'prompt',
+    'context_management',
+    'stream',
+    'stream_options',
+    'functionCall',
+    'toolChoice',
+    'parallelToolCalls',
+    'maxToolCalls',
+    'conversationId'
+])
+
+function isolateMemoryPayload(payload, currentTurnField) {
+    for (const field of MEMORY_ISOLATED_FIELDS) {
+        if (field !== currentTurnField) delete payload[field]
+    }
+    payload.stream = false
+    if (currentTurnField === 'input') {
+        payload.store = false
+        payload.background = false
+    }
+}
+
+function isReservedMemoryPromptField(name) {
+    return (
+        MEMORY_ISOLATED_FIELDS.has(name) ||
+        ['model', 'temperature', 'max_tokens', 'max_completion_tokens', 'max_output_tokens'].includes(name)
+    )
+}
 
 function mergeResponseTools(functionTools = [], openaiResponses = {}) {
     const extraTools = Array.isArray(openaiResponses.tools) ? openaiResponses.tools : []
@@ -528,7 +578,7 @@ export class OpenAIClient extends AbstractClient {
         return wsConfig.ResponsesWSClass || (await loadResponsesWSClass())
     }
 
-    buildOpenAIClientOptions(apiKey, mergedHeaders, channelProxy, responsePath) {
+    buildOpenAIClientOptions(apiKey, mergedHeaders, channelProxy, responsePath, providerAttempt) {
         const clientOptions = {
             apiKey,
             defaultHeaders: mergedHeaders
@@ -559,6 +609,7 @@ export class OpenAIClient extends AbstractClient {
         const customChatPath = this.endpoints?.chat || this.chatPath
         const customModelsPath = this.endpoints?.models || this.modelsPath
         const customResponsePath = responsePath || this.endpoints?.responses || this.responsePath
+        const observedFetch = providerAttempt ? observeProviderFetch(fetch, providerAttempt) : null
         if (
             customChatPath ||
             customModelsPath ||
@@ -588,8 +639,10 @@ export class OpenAIClient extends AbstractClient {
                     newUrl = buildEndpointUrl(this.endpoints.images)
                     logger.debug(`[OpenAI适配器] 使用自定义图像生成端点: ${newUrl}`)
                 }
-                return fetch(newUrl, init)
+                return (observedFetch || fetch)(newUrl, init)
             }
+        } else if (providerAttempt) {
+            clientOptions.fetch = observedFetch
         }
 
         return clientOptions
@@ -706,7 +759,7 @@ export class OpenAIClient extends AbstractClient {
         }
     }
 
-    buildResponsesPayload(requestPayload, options = {}) {
+    buildResponsesPayload(requestPayload, options = {}, currentInstructions) {
         const openaiResponses = resolveOpenAIResponsesOptions(options, this.options)
         const payload = {
             model: requestPayload.model,
@@ -732,6 +785,7 @@ export class OpenAIClient extends AbstractClient {
         const systemPromptConfig = resolveSystemPromptConfig(options, this.options)
         if (
             systemPromptConfig?.fieldName &&
+            (!options.providerAttempt || !isReservedMemoryPromptField(systemPromptConfig.fieldName)) &&
             (systemPromptConfig.target === 'top_level_text' || systemPromptConfig.target === 'top_level_object') &&
             requestPayload[systemPromptConfig.fieldName] !== undefined
         ) {
@@ -740,6 +794,13 @@ export class OpenAIClient extends AbstractClient {
         Object.keys(payload).forEach(key => {
             if (payload[key] === undefined || payload[key] === null) delete payload[key]
         })
+        if (options.providerAttempt) {
+            isolateMemoryPayload(payload, 'input')
+            if (currentInstructions === undefined) delete payload.instructions
+            else payload.instructions = currentInstructions
+            // Do not opt in to explicit upstream cache retention, regardless of its source.
+            delete payload.prompt_cache_retention
+        }
         return payload
     }
 
@@ -1565,12 +1626,22 @@ export class OpenAIClient extends AbstractClient {
             )
         }
 
-        const clientOptions = this.buildOpenAIClientOptions(apiKey, mergedHeaders, channelProxy)
-        if (sensitive) clientOptions.logLevel = 'off'
+        const clientOptions = this.buildOpenAIClientOptions(
+            apiKey,
+            mergedHeaders,
+            channelProxy,
+            undefined,
+            options.providerAttempt
+        )
+        if (sensitive || options.providerAttempt) clientOptions.logLevel = 'off'
         const client = new OpenAI(clientOptions)
 
         const messages = []
-        const systemPromptConfig = resolveSystemPromptConfig(options, this.options)
+        let systemPromptConfig = resolveSystemPromptConfig(options, this.options)
+        if (options.providerAttempt && isReservedMemoryPromptField(systemPromptConfig?.fieldName)) {
+            // A reserved top-level target is not a valid system prompt destination for memory.
+            systemPromptConfig = { ...systemPromptConfig, target: 'messages' }
+        }
 
         /*
          * 图片预处理：根据渠道 imageConfig.transferMode 决定处理方式
@@ -1648,7 +1719,7 @@ export class OpenAIClient extends AbstractClient {
             tools = tools.map(tool => sanitizeToolWithMetadata(tool))
         }
         // 根据 options.stream 决定是否使用流式
-        const useStream = options.stream === true
+        const useStream = !options.providerAttempt && options.stream === true
 
         const requestPayload = {
             temperature: options.temperature,
@@ -1696,14 +1767,16 @@ export class OpenAIClient extends AbstractClient {
             }
         })
 
+        // Keep the current turn's instructions before templates or Responses defaults can replace them.
+        const currentInstructions = options.providerAttempt && useResponsesApi ? requestPayload.instructions : undefined
+
         /* 应用自定义请求体模板（支持占位符），合并/覆盖已构建的请求体字段 */
         const requestBodyTemplate = this.options?.requestBodyTemplate || options.requestBodyTemplate
-        if (requestBodyTemplate) {
-            const bodyOverrides = requestTemplateService.buildRequestBody(requestBodyTemplate, templateContext)
-            if (bodyOverrides && typeof bodyOverrides === 'object') {
-                Object.assign(requestPayload, bodyOverrides)
-                logger.debug('[OpenAI适配器] 已应用自定义请求体模板:', Object.keys(bodyOverrides).join(', '))
-            }
+        const bodyOverrides =
+            requestBodyTemplate && requestTemplateService.buildRequestBody(requestBodyTemplate, templateContext)
+        if (bodyOverrides && typeof bodyOverrides === 'object') {
+            Object.assign(requestPayload, bodyOverrides)
+            logger.debug('[OpenAI适配器] 已应用自定义请求体模板:', Object.keys(bodyOverrides).join(', '))
         }
 
         applyVendorThinkingPayload(requestPayload, enableReasoning, this.baseUrl, thinkingVendorControl)
@@ -1719,11 +1792,15 @@ export class OpenAIClient extends AbstractClient {
             requestPayload.stream = this.shouldUseExperimentalOpenAIWs(options) ? false : useStream
             delete requestPayload.stream_options
         }
+        if (options.providerAttempt) {
+            requestPayload.messages = messages
+            isolateMemoryPayload(requestPayload, 'messages')
+        }
 
         logger.debug(
             '[OpenAI适配器] 请求:',
             JSON.stringify({
-                model: requestPayload.model,
+                model: options.providerAttempt ? model : requestPayload.model,
                 stream: requestPayload.stream,
                 interface: useResponsesApi ? 'responses' : 'chat',
                 messages: requestPayload.messages?.length,
@@ -1733,18 +1810,25 @@ export class OpenAIClient extends AbstractClient {
         if (requestPayload.tools?.length > 0) {
             requestPayload.tools.map(t => t.function?.name).filter(Boolean)
         }
-        if (!sensitive && logger.level === 'debug') {
+        if (!sensitive && !options.providerAttempt && logger.level === 'debug') {
             const sanitizedMessages = this.sanitizeMessagesForLog(requestPayload.messages)
             logger.debug('[OpenAI适配器] 实际Messages内容:', JSON.stringify(sanitizedMessages, null, 2))
         }
 
         let chatCompletion
         try {
+            const sdkOptions = options.signal ? providerRequestOptions(options, clientOptions.timeout) : undefined
             let response
             if (useResponsesApi) {
-                const responsesPayload = this.buildResponsesPayload(requestPayload, options)
+                const responsesPayload = this.buildResponsesPayload(requestPayload, options, currentInstructions)
+                if (options[ENFORCE_MEMORY_OUTPUT_LIMIT]) {
+                    // 自定义顶层字段路由也不能把 Chat 专用限额带回 Responses 请求。
+                    delete responsesPayload.max_tokens
+                    delete responsesPayload.max_completion_tokens
+                    responsesPayload.max_output_tokens = options.maxToken
+                }
                 traceBymResponsesPayload(responsesPayload, options)
-                if (this.shouldUseExperimentalOpenAIWs(options)) {
+                if (!options.providerAttempt && this.shouldUseExperimentalOpenAIWs(options)) {
                     try {
                         response = await this.createResponsesViaSdkWebSocket(client, responsesPayload, options)
                         chatCompletion = response
@@ -1756,14 +1840,30 @@ export class OpenAIClient extends AbstractClient {
                     }
                 }
                 if (!chatCompletion) {
-                    response = await client.responses.create(responsesPayload)
+                    response = await client.responses.create(responsesPayload, sdkOptions)
+                    options.providerAttempt?.metadata({
+                        reportedModel: response?.model,
+                        responseId: response?.id,
+                        usage: normalizeOpenAIUsage(projectProviderUsage(response?.usage))
+                    })
                     chatCompletion = responsesPayload.stream
                         ? await this.collectResponsesStream(response)
                         : this.responsesOutputToChatCompletion(response)
                 }
             } else {
                 requestPayload.messages = normalizeChatCompletionMessages(requestPayload.messages)
-                response = await client.chat.completions.create(requestPayload)
+                if (options[ENFORCE_MEMORY_OUTPUT_LIMIT]) {
+                    // 模板只声明一种合法字段时沿用它；没声明或两种都有时用适配器原选项。
+                    const hasCompletionLimit = bodyOverrides?.max_completion_tokens != null
+                    const hasLegacyLimit = bodyOverrides?.max_tokens != null
+                    const useCompletionLimit =
+                        hasCompletionLimit === hasLegacyLimit ? isThinkingModel : hasCompletionLimit
+                    delete requestPayload.max_tokens
+                    delete requestPayload.max_completion_tokens
+                    delete requestPayload.max_output_tokens
+                    requestPayload[useCompletionLimit ? 'max_completion_tokens' : 'max_tokens'] = options.maxToken
+                }
+                response = await client.chat.completions.create(requestPayload, sdkOptions)
             }
 
             // 如果是流式响应，需要收集所有 chunk
@@ -1911,15 +2011,25 @@ export class OpenAIClient extends AbstractClient {
             logger.error('[OpenAI适配器] API错误详情:', errorMetadata)
 
             // 保存错误日志到文件
-            logService.apiError('OpenAI', model, sensitive ? errorMetadata : error, {
-                ...(!sensitive && { baseUrl: this.baseUrl, messages, tools: requestPayload.tools }),
-                stream: useStream,
-                temperature: requestPayload.temperature,
-                maxTokens: requestPayload.max_tokens || requestPayload.max_completion_tokens
-            })
+            if (!options.providerAttempt) {
+                logService.apiError('OpenAI', model, sensitive ? errorMetadata : error, {
+                    ...(!sensitive && { baseUrl: this.baseUrl, messages, tools: requestPayload.tools }),
+                    stream: useStream,
+                    temperature: requestPayload.temperature,
+                    maxTokens: requestPayload.max_tokens || requestPayload.max_completion_tokens
+                })
+            }
 
             // Re-throw to be handled by caller
             throw error
+        }
+
+        if (!useResponsesApi) {
+            options.providerAttempt?.metadata({
+                reportedModel: chatCompletion?.model,
+                responseId: chatCompletion?.id,
+                usage: normalizeOpenAIUsage(projectProviderUsage(chatCompletion?.usage))
+            })
         }
 
         // 检查是否返回了错误
@@ -1966,12 +2076,14 @@ export class OpenAIClient extends AbstractClient {
             .map(ch => ch.content)
             .reduce((a, b) => [...a, ...b], [])
 
-        let toolCalls = chatCompletion.choices
-            .map(convertMessage)
-            .filter(ch => ch.toolCalls)
-            .map(ch => ch.toolCalls)
-            .reduce((a, b) => [...a, ...b], [])
-        const textContents = contents.filter(c => c.type === 'text')
+        let toolCalls = options.providerAttempt
+            ? []
+            : chatCompletion.choices
+                  .map(convertMessage)
+                  .filter(ch => ch.toolCalls)
+                  .map(ch => ch.toolCalls)
+                  .reduce((a, b) => [...a, ...b], [])
+        const textContents = options.providerAttempt ? [] : contents.filter(c => c.type === 'text')
         for (let i = 0; i < textContents.length; i++) {
             const textItem = textContents[i]
             if (

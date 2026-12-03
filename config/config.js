@@ -82,6 +82,11 @@ export function cloneConfigValue(value) {
     return deserialize(serialize(value))
 }
 
+/** 0 表示保留各记忆入口的限额，正的安全整数表示覆盖。 */
+export function isValidMemoryMaxOutputTokens(value) {
+    return Number.isSafeInteger(value) && value >= 0
+}
+
 /**
  * Configuration manager for the plugin
  */
@@ -657,8 +662,10 @@ export class Config {
                 pollBatchSize: 20, // 单轮轮询最多处理的用户数
                 maxMemories: 50, // 每用户最大记忆数
                 model: '', // 记忆提取使用的模型（留空使用默认模型）
+                maxOutputTokens: 0, // 单次记忆 LLM 输出上限（0 保留各入口默认值）
                 // 记忆 LLM 频率与并发控制
                 llmConcurrency: 2, // 记忆相关 LLM 请求的全局并发上限（1-8）
+                summaryFallbackModel: '', // 记忆提取、总结共用备选模型（空值不跨模型回退）
                 llmTimeoutMs: 60000, // 单次记忆 LLM 请求超时（毫秒）
                 summarizeCooldownMinutes: 120, // 同一用户两次总结的最小间隔（分钟）
                 minNewMessages: 6, // 冷却期满后还需累计的新消息条数

@@ -9,11 +9,9 @@ const logger = chatLogger
 import config from '../../../config/config.js'
 import { databaseService } from './DatabaseService.js'
 import { LlmService } from '../llm/LlmService.js'
-import { delegateRequest } from '../llm/LlmDelegator.js'
-import { statsService } from '../stats/StatsService.js'
 import { resolveClientTemperature } from '../llm/TemperatureResolver.js'
 import { formatUserMemoryBlock } from '../memory/MemoryService.js'
-import { memoryLlmScheduler } from '../memory/MemoryLlmScheduler.js'
+import { sendMemoryLlm } from '../memory/llmHelper.js'
 
 /** 时间戳 Map 的条目上限 */
 const TIME_MAP_MAX_SIZE = 5000
@@ -299,9 +297,6 @@ export class MemoryManager {
     async analyzeGroupContext(groupId, messages) {
         const groupConfig = config.get('memory.groupContext') || {}
 
-        let startTime = null
-        let channelInfo = null
-        let model = null
 
         try {
             // 构建对话文本
@@ -332,13 +327,14 @@ export class MemoryManager {
                 analysisTypes: analysisTypes.join('、') || undefined
             })
 
-            const startTime = Date.now()
             const memoryModel = config.get('memory.model')
-            const client = await LlmService.getChatClient({ model: memoryModel || undefined })
-            channelInfo = client._channelInfo || {}
-            model = channelInfo.model || config.get('llm.defaultModel')
+            const client = await LlmService.getChatClient({
+                model: memoryModel || undefined,
+                preferRankedChannel: true
+            })
+            const model = client._channelInfo?.model || config.get('llm.defaultModel')
             const _temp = resolveClientTemperature(client, 0.3)
-            const result = await this._sendMemoryLlm(
+            const { response: result } = await sendMemoryLlm(
                 client,
                 { role: 'user', content: [{ type: 'text', text: prompt }] },
                 {
@@ -347,31 +343,10 @@ export class MemoryManager {
                     disableHistorySave: true,
                     ...(_temp !== undefined ? { temperature: _temp } : {})
                 },
-                'MemoryGroupContext',
-                `group:${groupId}`
+                { caller: 'MemoryGroupContext', source: '群记忆总结', groupId, scopeKey: `group:${groupId}` }
             )
 
             const responseText = result.contents?.[0]?.text?.trim() || ''
-            // 记录统计
-            try {
-                const recordSuccess = typeof responseText === 'string' && responseText.length > 0
-                await statsService.recordApiCall({
-                    channelId: channelInfo.id || 'memory',
-                    channelName: channelInfo.name || '记忆服务',
-                    model,
-                    reportedModel: result.model || null,
-                    duration: Date.now() - startTime,
-                    success: recordSuccess,
-                    source: '群记忆总结',
-                    groupId,
-                    responseText,
-                    apiUsage: result.usage,
-                    request: { messages: [{ role: 'user', content: prompt }], model },
-                    response: !recordSuccess ? { error: '响应为空' } : null
-                })
-            } catch (e) {
-                /* 统计失败不影响主流程 */
-            }
 
             if (!responseText || responseText === '无' || responseText.length < 10) return
 
@@ -451,20 +426,6 @@ export class MemoryManager {
             )
         } catch (error) {
             logger.debug(`[MemoryManager] 分析群 ${groupId} 上下文失败:`, error.message)
-            try {
-                await statsService.recordApiCall({
-                    channelId: channelInfo?.id || 'memory',
-                    channelName: channelInfo?.name || '记忆服务',
-                    model: model || config.get('llm.defaultModel'),
-                    duration: startTime ? Date.now() - startTime : 0,
-                    success: false,
-                    error: error.message || String(error),
-                    source: '群记忆总结',
-                    groupId
-                })
-            } catch (e) {
-                /* 统计失败不影响主流程 */
-            }
         }
     }
 
@@ -718,9 +679,6 @@ export class MemoryManager {
      * @param {string} userId
      */
     async analyzeUserConversations(userId, options = {}) {
-        let startTime2 = null
-        let channelInfo2 = null
-        let model2 = null
         let groupId = undefined
 
         try {
@@ -821,16 +779,16 @@ ${dialogText}
 不要输出小标题、分隔线、步骤说明或任何形式的思考过程。
 没有任何值得记录的信息时，只输出一个字：无`
 
-            startTime2 = Date.now()
             const memoryModel2 = config.get('memory.model')
             const client = await LlmService.getChatClient({
                 model: memoryModel2 || undefined,
+                preferRankedChannel: true,
+                preserveRequestedModel: true,
                 ...(groupId !== null && groupId !== undefined && groupId !== '' ? { groupId: String(groupId) } : {})
             })
-            channelInfo2 = client._channelInfo || {}
-            model2 = channelInfo2.model || config.get('llm.defaultModel')
+            const model2 = client._channelInfo?.model || config.get('llm.defaultModel')
             const _temp2 = resolveClientTemperature(client, 0.3)
-            const result = await this._sendMemoryLlm(
+            const { response: result } = await sendMemoryLlm(
                 client,
                 { role: 'user', content: [{ type: 'text', text: prompt }] },
                 {
@@ -839,8 +797,7 @@ ${dialogText}
                     disableHistorySave: true,
                     ...(_temp2 !== undefined ? { temperature: _temp2 } : {})
                 },
-                'MemoryAnalyzeUser',
-                memoryUserId
+                { caller: 'MemoryAnalyzeUser', source: '记忆总结', userId, groupId, scopeKey: memoryUserId }
             )
 
             const responseText = result.contents?.[0]?.text?.trim() || ''
@@ -862,26 +819,6 @@ ${dialogText}
                             line
                         )
                 )
-            // 记录统计
-            try {
-                const recordSuccess = typeof responseText === 'string' && responseText.length > 0
-                await statsService.recordApiCall({
-                    channelId: channelInfo2.id || 'memory',
-                    channelName: channelInfo2.name || '记忆服务',
-                    model: model2,
-                    reportedModel: result.model || null,
-                    duration: Date.now() - startTime2,
-                    success: recordSuccess,
-                    source: '记忆总结',
-                    userId,
-                    responseText,
-                    apiUsage: result.usage,
-                    request: { messages: [{ role: 'user', content: prompt }], model: model2 },
-                    response: !recordSuccess ? { error: '响应为空' } : null
-                })
-            } catch (e) {
-                /* 统计失败不影响主流程 */
-            }
 
             if (!responseText || responseText === '无' || responseText.length < 5) {
                 return { success: false, error: '总结模型未返回有效记忆', reason: 'empty_summary' }
@@ -909,21 +846,6 @@ ${dialogText}
             }
         } catch (error) {
             logger.debug(`[MemoryManager] 分析用户 ${userId} 对话失败:`, error.message)
-            try {
-                await statsService.recordApiCall({
-                    channelId: channelInfo2?.id || 'memory',
-                    channelName: channelInfo2?.name || '记忆服务',
-                    model: model2 || config.get('llm.defaultModel'),
-                    duration: startTime2 ? Date.now() - startTime2 : 0,
-                    success: false,
-                    error: error.message || String(error),
-                    source: '记忆总结',
-                    userId,
-                    ...(groupId !== undefined && groupId !== null && groupId !== '' ? { groupId } : {})
-                })
-            } catch (e) {
-                /* 统计失败不影响主流程 */
-            }
             return { success: false, error: error.message, reason: 'exception' }
         }
     }
@@ -1016,9 +938,6 @@ ${dialogText}
     async extractMemoryFromConversation(userId, userMessage, assistantResponse, options = {}) {
         if (!config.get('memory.enabled')) return
 
-        let startTime3 = null
-        let channelInfo3 = null
-        let model3 = null
 
         try {
             const storageUserId = this.getScopedMemoryUserId(userId, options?.groupId)
@@ -1063,18 +982,17 @@ ${existingMemoryList || '暂无'}
 【输出格式】
 直接输出记忆内容，每行一条，最多10条。无有效信息则输出"无"：`
 
-            startTime3 = Date.now()
             const memoryModel3 = config.get('memory.model')
             const client = await LlmService.getChatClient({
                 model: memoryModel3 || undefined,
+                preferRankedChannel: true,
                 ...(options?.groupId !== undefined && options?.groupId !== null && options?.groupId !== ''
                     ? { groupId: String(options.groupId) }
                     : {})
             })
-            channelInfo3 = client._channelInfo || {}
-            model3 = channelInfo3.model || config.get('llm.defaultModel')
+            const model3 = client._channelInfo?.model || config.get('llm.defaultModel')
             const _temp3 = resolveClientTemperature(client, 0.3)
-            const result = await this._sendMemoryLlm(
+            const { response: result } = await sendMemoryLlm(
                 client,
                 { role: 'user', content: [{ type: 'text', text: mergePrompt }] },
                 {
@@ -1083,30 +1001,16 @@ ${existingMemoryList || '暂无'}
                     disableHistorySave: true,
                     ...(_temp3 !== undefined ? { temperature: _temp3 } : {})
                 },
-                'MemoryAutoExtract',
-                this.getScopedMemoryUserId(userId, options?.groupId)
+                {
+                    caller: 'MemoryAutoExtract',
+                    source: '记忆提取',
+                    userId,
+                    groupId: options?.groupId,
+                    scopeKey: this.getScopedMemoryUserId(userId, options?.groupId)
+                }
             )
 
             const responseText = result.contents?.[0]?.text?.trim()
-            try {
-                const recordSuccess = typeof responseText === 'string' && responseText.length > 0
-                await statsService.recordApiCall({
-                    channelId: channelInfo3.id || 'memory',
-                    channelName: channelInfo3.name || '记忆服务',
-                    model: model3,
-                    reportedModel: result.model || null,
-                    duration: Date.now() - startTime3,
-                    success: recordSuccess,
-                    source: '记忆提取',
-                    userId,
-                    responseText: responseText || '',
-                    apiUsage: result.usage,
-                    request: { messages: [{ role: 'user', content: mergePrompt }], model: model3 },
-                    response: !recordSuccess ? { error: '响应为空' } : null
-                })
-            } catch (e) {
-                /* 统计失败不影响主流程 */
-            }
 
             if (!responseText || responseText === '无' || responseText.length < 5) return null
 
@@ -1119,70 +1023,8 @@ ${existingMemoryList || '暂无'}
             }
         } catch (error) {
             logger.warn('[MemoryManager] 自动提取记忆失败:', error.message)
-            try {
-                await statsService.recordApiCall({
-                    channelId: channelInfo3?.id || 'memory',
-                    channelName: channelInfo3?.name || '记忆服务',
-                    model: model3 || config.get('llm.defaultModel'),
-                    duration: startTime3 ? Date.now() - startTime3 : 0,
-                    success: false,
-                    error: error.message || String(error),
-                    source: '记忆提取',
-                    userId,
-                    ...(options?.groupId !== undefined && options?.groupId !== null && options?.groupId !== ''
-                        ? { groupId: options.groupId }
-                        : {})
-                })
-            } catch (e) {
-                /* 统计失败不影响主流程 */
-            }
         }
         return null
-    }
-
-    /**
-     * 带渠道委托的旁路调用：统一经 LlmDelegator 调度
-     * 仅接受内部统一客户端
-     * 其他客户端直接拒绝，不再保留直连路径。
-     * @param {Object} client - LLM 客户端
-     * @param {Object} message - 用户消息（内部格式）
-     * @param {Object} requestOptions - 请求选项（含 model/maxToken/temperature 等）
-     * @param {string} caller - 调用者标签
-     * @returns {Promise<Object>} 客户端响应
-     */
-    /**
-     * 通过委托器发送记忆 LLM 请求。
-     * 统一经记忆模块并发闸门，避免轮询/手动入口同时占满渠道。
-     *
-     * @param {Object} client - LlmService.getChatClient 构造的内部客户端
-     * @param {Object} message - 用户消息
-     * @param {Object} requestOptions - 请求选项
-     * @param {string} [caller] - 调用者标识
-     * @param {string} [scopeKey] - 作用域标识（用于日志与限流归因）
-     * @returns {Promise<Object>} 原始响应
-     */
-    async _sendMemoryLlm(client, message, requestOptions, caller, scopeKey = null) {
-        const isInternalClient =
-            typeof client?._channelInfo?.id === 'string' &&
-            (typeof client?.sendMessage === 'function' || typeof client?.sendMessageWithHistory === 'function')
-        if (!isInternalClient) {
-            throw new Error('[MemoryManager] 非内部客户端无法委托调度，请使用 getChatClient 构造客户端')
-        }
-        const result = await memoryLlmScheduler.run(
-            () =>
-                delegateRequest({
-                    userMessage: message,
-                    initialModel: requestOptions.model || client._channelInfo?.model,
-                    initialChannel: client._channelInfo?.channel || null,
-                    initialClient: client,
-                    clientBaseOptions: {},
-                    requestOptions,
-                    event: null,
-                    source: caller || 'memory'
-                }),
-            { caller: caller || 'memory', scopeKey }
-        )
-        return result.response
     }
 
     /**
@@ -1527,9 +1369,6 @@ ${existingMemoryList || '暂无'}
             model = null
         } = options
 
-        let startApiTime = null
-        let channelInfo = null
-        let usedModel = null
 
         try {
             await this.init()
@@ -1605,46 +1444,28 @@ ${existingMemoryList || '暂无'}
             })
 
             // 7. 调用LLM进行总结
-            startApiTime = Date.now()
             const memoryModel = model || config.get('memory.model')
-            const client = await LlmService.getChatClient({ model: memoryModel || undefined })
-            channelInfo = client._channelInfo || {}
-            usedModel = channelInfo.model || config.get('llm.defaultModel')
+            const client = await LlmService.getChatClient({
+                model: memoryModel || undefined,
+                preferRankedChannel: true
+            })
+            const primaryModel = client._channelInfo?.model || config.get('llm.defaultModel')
 
             const _temp4 = resolveClientTemperature(client, 0.3)
-            const result = await this._sendMemoryLlm(
+            const { response: result, usedModel } = await sendMemoryLlm(
                 client,
                 { role: 'user', content: [{ type: 'text', text: prompt }] },
                 {
-                    model: usedModel,
+                    model: primaryModel,
                     maxToken: 800,
                     disableHistorySave: true,
                     ...(_temp4 !== undefined ? { temperature: _temp4 } : {})
                 },
-                'MemoryTimeRange',
-                `group:${groupId}`
+                { caller: 'MemoryTimeRange', source: '时间段记忆总结', groupId, scopeKey: `group:${groupId}` }
             )
 
             const responseText = result.contents?.[0]?.text?.trim() || ''
 
-            // 记录统计
-            try {
-                await statsService.recordApiCall({
-                    channelId: channelInfo.id || 'memory',
-                    channelName: channelInfo.name || '记忆服务',
-                    model: usedModel,
-                    reportedModel: result.model || null,
-                    duration: Date.now() - startApiTime,
-                    success: typeof responseText === 'string' && responseText.length > 0,
-                    source: '时间段记忆总结',
-                    groupId,
-                    responseText,
-                    apiUsage: result.usage,
-                    request: { model: usedModel, timeRange: timeRangeMinutes }
-                })
-            } catch (e) {
-                /* 统计失败不影响主流程 */
-            }
 
             if (!responseText || responseText === '无' || responseText.length < 10) {
                 return {
@@ -1739,20 +1560,6 @@ ${existingMemoryList || '暂无'}
             }
         } catch (error) {
             logger.error(`[MemoryManager] 时间段总结失败 [${groupId}]:`, error.message)
-            try {
-                await statsService.recordApiCall({
-                    channelId: channelInfo?.id || 'memory',
-                    channelName: channelInfo?.name || '记忆服务',
-                    model: usedModel || config.get('llm.defaultModel'),
-                    duration: startApiTime ? Date.now() - startApiTime : 0,
-                    success: false,
-                    error: error.message || String(error),
-                    source: '时间段记忆总结',
-                    groupId
-                })
-            } catch (e) {
-                /* 统计失败不影响主流程 */
-            }
             return { success: false, error: error.message }
         }
     }

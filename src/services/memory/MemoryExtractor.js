@@ -133,7 +133,7 @@ class MemoryExtractor {
         try {
             // 调用 LLM 提取记忆
             const prompt = EXTRACTION_PROMPT.replace('{dialogText}', dialogText)
-            const response = await this.callLLM(prompt)
+            const response = await this.callLLM(prompt, { userId, groupId })
 
             if (!response || response.trim() === '无' || response.trim() === '') {
                 return []
@@ -364,8 +364,10 @@ class MemoryExtractor {
     /**
      * 调用 LLM（使用共享辅助函数）
      */
-    async callLLM(prompt) {
+    async callLLM(prompt, scope = {}) {
         return callMemoryLLM(this.llmClient, prompt, {
+            ...scope,
+            source: '记忆提取',
             maxTokens: 1000,
             temperature: 0.3,
             caller: 'MemoryExtractor'
