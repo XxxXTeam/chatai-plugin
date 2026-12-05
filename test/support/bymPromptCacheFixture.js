@@ -270,30 +270,6 @@ export function createBymFixture({
         options: { apiInterface: 'responses', imageConfig: { transferMode: 'url' }, ready: async () => {} },
         context: { setOptions: noop, setHistoryMessages: noop, setClient: noop }
     })
-<<<<<<< HEAD
-
-||||||| parent of 1cc0579b ([verified] fix(bym): 防止流式思考内容泄露到群聊)
-    const wiredClient = {
-        options: realClient.options,
-        tools: [],
-        setOnMessageWithToolCall: noop,
-        async sendMessage(message, options) {
-            finalOptions.push(structuredClone(options))
-            return realClient.sendMessage(message, options)
-        }
-    }
-=======
-    const wiredClient = {
-        options: realClient.options,
-        tools: [],
-        setOnMessageWithToolCall: noop,
-        async sendMessage(message, options) {
-            finalOptions.push(structuredClone(options))
-            return realClient.sendMessage(message, options)
-        }
-    }
-    if (providerFetch) wiredClient.streamMessage = (...args) => realClient.streamMessage(...args)
->>>>>>> 1cc0579b ([verified] fix(bym): 防止流式思考内容泄露到群聊)
     const { ContextManager, buildGroupEnvironmentPrompt } = load(
         'src/services/llm/ContextManager.js',
         ['ContextManager', 'buildGroupEnvironmentPrompt'],
@@ -365,19 +341,14 @@ export function createBymFixture({
         return realClient.sendMessage(message, options)
     }
     wiredClient.setOnMessageWithToolCall = noop
-    wiredClient.streamMessage = channel.apiInterface === 'chat' ? realClient.streamMessage.bind(realClient) : undefined
+    wiredClient.streamMessage =
+        providerFetch || channel.apiInterface === 'chat' ? realClient.streamMessage.bind(realClient) : undefined
     const channelManager = {
         channels: new Map([[channel.id, channel]]),
         init: async () => {},
-<<<<<<< HEAD
         getBestChannel: () => (managed ? channel : null),
-        getAvailableChannels: () => [],
-||||||| parent of 1cc0579b ([verified] fix(bym): 防止流式思考内容泄露到群聊)
-        getBestChannel: () => channel,
-=======
-        getBestChannel: () => channel,
-        getAvailableChannels: (_model, { excludeChannelId } = {}) => (channel.id === excludeChannelId ? [] : [channel]),
->>>>>>> 1cc0579b ([verified] fix(bym): 防止流式思考内容泄露到群聊)
+        getAvailableChannels: (_model, { excludeChannelId } = {}) =>
+            managed && channel.id !== excludeChannelId ? [channel] : [],
         getChannelKey: () => ({ key: 'fixture-key', keyIndex: 0 }),
         getActualModel: () => ({ actualModel: 'fixture-model', mapped: false }),
         startRequest: noop,
