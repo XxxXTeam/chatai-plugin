@@ -85,6 +85,7 @@ export class ChatService {
      * @param {string} options.userId - 用户ID（必填）
      * @param {string} [options.message] - 消息文本
      * @param {Array<Object>} [options.images=[]] - 图片数组（支持URL或base64）
+     * @param {{text?: string, images: Object[]}} [options.bymForwardInput] - BYM 本轮正文替换和追加的内联图，不用于技能或历史
      * @param {string} [options.model] - 指定模型（可选，默认使用配置）
      * @param {boolean} [options.stream=false] - 是否使用流式响应
      * @param {Object} [options.preset] - 预设配置对象
@@ -953,6 +954,21 @@ export class ChatService {
             return true
         })
         const isolation = contextManager.getIsolationMode()
+        let requestUserMessage = userMessage
+        const bymForwardInput = isBym ? options.bymForwardInput : null
+        if (bymForwardInput) {
+            const content = messageContent.map(part => ({ ...part }))
+            if (bymForwardInput.text !== undefined && bymForwardInput.text !== message) {
+                const textPart = { type: 'text', text: bymForwardInput.text }
+                if (message) content[0] = textPart
+                else content.unshift(textPart)
+            }
+            for (const image of bymForwardInput.images || []) {
+                const inlineImage = normalizeInlineImageContent(image)
+                if (inlineImage) content.push(inlineImage)
+            }
+            requestUserMessage = { ...userMessage, content }
+        }
         if (groupId && !isolation.groupUserIsolation && groupContextSharingEnabled) {
             if (!disableHistoryRead) appendTurnContext('\n\n' + buildGroupAttention(validHistory, event))
             validHistory = contextManager.buildLabeledContext(validHistory)
@@ -967,6 +983,13 @@ export class ChatService {
                 currentUserLabel,
                 currentUserUin
             )
+            if (requestUserMessage !== userMessage) {
+                requestUserMessage.content = contextManager.addUserLabelToContent(
+                    requestUserMessage.content,
+                    currentUserLabel,
+                    currentUserUin
+                )
+            }
 
             // 获取群信息
             const groupName = event?.group_name || event?.group?.name || ''
@@ -1041,10 +1064,14 @@ export class ChatService {
         } else if (shouldDisableSystemPrompt) {
             logger.debug(`[ChatService] 预设已禁用系统提示词，不发送 system 消息`)
         }
-        messages.push(...transientContextMessages, ...validHistory, userMessage)
-
         /* 字符上限检查 */
         const maxCharacters = channelLlm.maxCharacters || 0
+        messages.push(...transientContextMessages, ...validHistory)
+        if (maxCharacters > 0 && requestUserMessage !== userMessage) {
+            // 分别裁剪出站正文和原文，不让展开内容影响诊断或历史。
+            enforceMaxCharacters([...structuredClone(messages), requestUserMessage], maxCharacters, 'ChatService')
+        }
+        messages.push(userMessage)
         enforceMaxCharacters(messages, maxCharacters, 'ChatService')
 
         const hasTools = client.tools && client.tools.length > 0
@@ -1103,6 +1130,7 @@ export class ChatService {
             historyLimit,
             ...(useTransientContext ? { transientContextMessages } : {}),
             ...(isBym ? { bymCacheTrace: true } : {}),
+            ...(requestUserMessage !== userMessage ? { historyUserContent: userMessage.content } : {}),
             ...thinkingOptions,
             event,
             presetId: effectivePresetId,
@@ -1230,7 +1258,7 @@ export class ChatService {
                 attachIntermediateCallback(client)
 
                 const delegateResult = await delegateRequest({
-                    userMessage,
+                    userMessage: requestUserMessage,
                     initialChannel: channel,
                     initialClient: client,
                     initialModel: llmModel,

@@ -962,11 +962,11 @@ export class BuiltinMcpServer {
      * @returns {Promise<*>} handler 返回值
      * @throws {Error} handler 抛错或超出等待上限时抛出
      */
-    async executeCustomHandler(handlerCode, args, ctx) {
+    async executeCustomHandler(handlerCode, args, ctx, sensitive = false) {
         const asyncFunctionCtor = Object.getPrototypeOf(async () => {}).constructor
 
         try {
-            const runtime = await this.buildToolRuntime(ctx)
+            const runtime = await this.buildToolRuntime(ctx, sensitive)
             const fn = new asyncFunctionCtor(
                 'args',
                 'ctx',
@@ -1015,7 +1015,7 @@ export class BuiltinMcpServer {
                 clearTimeout(timer)
             }
         } catch (error) {
-            logger.error('[BuiltinMCP] Custom tool execution error:', error)
+            logger.error('[BuiltinMCP] Custom tool execution error:', sensitive ? undefined : error)
             throw error
         }
     }
@@ -1023,7 +1023,7 @@ export class BuiltinMcpServer {
     /**
      * 构建工具运行时环境
      */
-    async buildToolRuntime(ctx) {
+    async buildToolRuntime(ctx, sensitive = false) {
         const { redisClient } = await import('../core/cache/RedisClient.js')
         const { chatService } = await import('../services/llm/ChatService.js')
         const { databaseService } = await import('../services/storage/DatabaseService.js')
@@ -1228,7 +1228,10 @@ export class BuiltinMcpServer {
                     const event = ctx?.getEvent?.()
                     const bot = ctx?.getBot?.()
                     const requestContext = event ? { event, bot } : null
-                    return mcpManager.callTool(name, toolArgs, { context: requestContext })
+                    return mcpManager.callTool(name, toolArgs, {
+                        context: requestContext,
+                        ...(sensitive && { sensitive: true })
+                    })
                 },
                 listTools: async () => {
                     const { mcpManager } = await import('./McpManager.js')
@@ -1245,6 +1248,7 @@ export class BuiltinMcpServer {
      * @param {Object} requestContext - 请求级上下文
      */
     async callTool(name, args, requestContext = null, callOptions = {}) {
+        const sensitive = callOptions.sensitive === true
         // 创建请求级上下文包装器，优先使用传入的上下文
         const context =
             isContextBoundMemoryTool(name) && !requestContext?.event
@@ -1262,7 +1266,7 @@ export class BuiltinMcpServer {
         const groupId = event?.group_id?.toString() || args?.group_id?.toString()
 
         const recordStats = async (result, error = null) => {
-            if (callOptions.skipStats === true) return
+            if (sensitive || callOptions.skipStats === true) return
             try {
                 const statsService = await getStatsService()
                 if (statsService) {
@@ -1398,7 +1402,10 @@ export class BuiltinMcpServer {
                 const bot = ctx.getBot?.() || ctx.bot || global.Bot
                 const botPerm = await getBotPermission(bot, groupId)
 
-                logger.debug(`[BuiltinMCP] Bot权限检查: 群${groupId}, role=${botPerm.role}, isAdmin=${botPerm.isAdmin}`)
+                if (!sensitive)
+                    logger.debug(
+                        `[BuiltinMCP] Bot权限检查: 群${groupId}, role=${botPerm.role}, isAdmin=${botPerm.isAdmin}`
+                    )
                 if (!botPerm.inGroup && botPerm.role === 'unknown') {
                     logger.warn(`[BuiltinMCP] 工具 ${name} 需要Bot在群内，但Bot可能不在该群`)
                 }
@@ -1436,7 +1443,10 @@ export class BuiltinMcpServer {
                         const targetPerm = await this.getGroupMemberRole(bot, groupId, targetId)
                         if (targetPerm === 'unknown') {
                             // 查不到目标身份时不能按"普通成员"处理，否则群主/管理员保护会被直接绕过
-                            logger.warn(`[BuiltinMCP] 无法确认目标(${targetId})在群${groupId}的身份，已拒绝 ${name}`)
+                            if (!sensitive)
+                                logger.warn(
+                                    `[BuiltinMCP] 无法确认目标(${targetId})在群${groupId}的身份，已拒绝 ${name}`
+                                )
                             return await formatRecordAndReturn(
                                 {
                                     success: false,
@@ -1448,7 +1458,7 @@ export class BuiltinMcpServer {
                             )
                         }
                         if (targetPerm === 'owner') {
-                            logger.warn(`[BuiltinMCP] 不能对群主(${targetId})执行 ${name}`)
+                            if (!sensitive) logger.warn(`[BuiltinMCP] 不能对群主(${targetId})执行 ${name}`)
                             return await formatRecordAndReturn(
                                 {
                                     success: false,
@@ -1460,7 +1470,7 @@ export class BuiltinMcpServer {
                             )
                         }
                         if (targetPerm === 'admin' && !botPerm.isOwner) {
-                            logger.warn(`[BuiltinMCP] 管理员不能对其他管理员(${targetId})执行 ${name}`)
+                            if (!sensitive) logger.warn(`[BuiltinMCP] 管理员不能对其他管理员(${targetId})执行 ${name}`)
                             return await formatRecordAndReturn(
                                 {
                                     success: false,
@@ -1479,7 +1489,7 @@ export class BuiltinMcpServer {
                  * 能走到这个分支的全是踢人 / 禁言 / 全员禁言 / 改群名 / 设管理 一类危险操作，
                  * 原实现只记一条 debug 就继续往下执行，等于在"查不到权限"时无条件放行。
                  */
-                logger.warn(`[BuiltinMCP] 工具 ${name} 的Bot权限检查失败，已拒绝执行: ${e.message}`)
+                if (!sensitive) logger.warn(`[BuiltinMCP] 工具 ${name} 的Bot权限检查失败，已拒绝执行: ${e.message}`)
                 return await formatRecordAndReturn(
                     {
                         success: false,
@@ -1501,7 +1511,7 @@ export class BuiltinMcpServer {
             if (jsTool.inputSchema) {
                 const validation = validateParams(args, jsTool.inputSchema, ctx)
                 if (!validation.valid) {
-                    logger.debug(`[BuiltinMCP] 参数验证失败: ${name} - ${validation.error}`)
+                    if (!sensitive) logger.debug(`[BuiltinMCP] 参数验证失败: ${name} - ${validation.error}`)
                     const errorResult = paramError(validation)
                     await recordStats(errorResult, new Error(validation.error))
                     return this.formatResult(errorResult)
@@ -1520,7 +1530,7 @@ export class BuiltinMcpServer {
                 await recordStats(result)
                 return this.formatResult(result)
             } catch (error) {
-                logger.error(`[BuiltinMCP] JS tool error: ${name}`, error)
+                if (!sensitive) logger.error(`[BuiltinMCP] JS tool error: ${name}`, error)
                 await recordStats(null, error)
                 return {
                     content: [{ type: 'text', text: `Error: ${error.message}` }],
@@ -1540,7 +1550,7 @@ export class BuiltinMcpServer {
             if (customTool.inputSchema) {
                 const validation = validateParams(args, customTool.inputSchema, ctx)
                 if (!validation.valid) {
-                    logger.debug(`[BuiltinMCP] 参数验证失败: ${name} - ${validation.error}`)
+                    if (!sensitive) logger.debug(`[BuiltinMCP] 参数验证失败: ${name} - ${validation.error}`)
                     const errorResult = paramError(validation)
                     await recordStats(errorResult, new Error(validation.error))
                     return this.formatResult(errorResult)
@@ -1548,11 +1558,11 @@ export class BuiltinMcpServer {
             }
 
             try {
-                const result = await this.executeCustomHandler(customTool.handler, args, ctx)
+                const result = await this.executeCustomHandler(customTool.handler, args, ctx, sensitive)
                 await recordStats(result)
                 return this.formatResult(result)
             } catch (error) {
-                logger.error(`[BuiltinMCP] Custom tool error: ${name}`, error)
+                if (!sensitive) logger.error(`[BuiltinMCP] Custom tool error: ${name}`, error)
                 await recordStats(null, error)
                 return {
                     content: [{ type: 'text', text: `Error: ${error.message}` }],
@@ -1562,14 +1572,14 @@ export class BuiltinMcpServer {
         }
         const modularTool = this.modularTools.find(t => t.name === name)
         if (modularTool) {
-            logger.debug(`[BuiltinMCP] 调用模块化工具: ${name}, 参数:`, JSON.stringify(args))
+            if (!sensitive) logger.debug(`[BuiltinMCP] 调用模块化工具: ${name}, 参数:`, JSON.stringify(args))
 
             // 参数验证
             if (modularTool.inputSchema) {
                 const validation = validateParams(args, modularTool.inputSchema, ctx)
-                logger.debug(`[BuiltinMCP] 参数验证结果: ${name}`, validation)
+                if (!sensitive) logger.debug(`[BuiltinMCP] 参数验证结果: ${name}`, validation)
                 if (!validation.valid) {
-                    logger.debug(`[BuiltinMCP] 参数验证失败: ${name} - ${validation.error}`)
+                    if (!sensitive) logger.debug(`[BuiltinMCP] 参数验证失败: ${name} - ${validation.error}`)
                     const errorResult = paramError(validation)
                     await recordStats(errorResult, new Error(validation.error))
                     return this.formatResult(errorResult)
@@ -1594,7 +1604,7 @@ export class BuiltinMcpServer {
                 await recordStats(result)
                 return this.formatResult(result)
             } catch (error) {
-                logger.error(`[BuiltinMCP] Modular tool error: ${name}`, error)
+                if (!sensitive) logger.error(`[BuiltinMCP] Modular tool error: ${name}`, error)
                 await recordStats(null, error)
                 return {
                     content: [{ type: 'text', text: `Error: ${error.message}` }],

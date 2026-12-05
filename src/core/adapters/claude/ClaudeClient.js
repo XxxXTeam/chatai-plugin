@@ -188,7 +188,10 @@ export class ClaudeClient extends AbstractClient {
      * @returns {Promise<HistoryMessage & { usage: ModelUsage }>}
      */
     async _sendMessage(histories, apiKey, options) {
-        const client = new Anthropic(this.buildClaudeClientOptions(apiKey, this.getClaudeEndpointMap()))
+        const sensitive = Array.isArray(options.historyUserContent)
+        const clientOptions = this.buildClaudeClientOptions(apiKey, this.getClaudeEndpointMap())
+        if (sensitive) clientOptions.logLevel = 'off'
+        const client = new Anthropic(clientOptions)
 
         const model = resolveModelName(options.model, DEFAULT_CLAUDE_MODEL)
 
@@ -259,7 +262,7 @@ export class ClaudeClient extends AbstractClient {
         // 调用API
         const response = await client.messages.create(requestPayload)
 
-        logger.info('[Claude适配器] API响应:', JSON.stringify(response).substring(0, 300))
+        if (!sensitive) logger.info('[Claude适配器] API响应:', JSON.stringify(response).substring(0, 300))
 
         if (!response) {
             throw new Error('API返回空响应')
@@ -285,7 +288,7 @@ export class ClaudeClient extends AbstractClient {
                     textItem.text.includes('```') ||
                     textItem.text.includes('"name"'))
             ) {
-                const { cleanText, toolCalls: parsedToolCalls } = parseXmlToolCalls(textItem.text)
+                const { cleanText, toolCalls: parsedToolCalls } = parseXmlToolCalls(textItem.text, sensitive)
                 if (parsedToolCalls.length > 0) {
                     textItem.text = cleanText
                     toolCalls = [...toolCalls, ...parsedToolCalls]
@@ -329,7 +332,9 @@ export class ClaudeClient extends AbstractClient {
      */
     async streamMessage(histories, options) {
         const apiKey = await import('../../utils/helpers.js').then(m => m.getKey(this.apiKey, this.multipleKeyStrategy))
-        const client = new Anthropic(this.buildClaudeClientOptions(apiKey, this.getClaudeEndpointMap()))
+        const clientOptions = this.buildClaudeClientOptions(apiKey, this.getClaudeEndpointMap())
+        if (Array.isArray(options.historyUserContent)) clientOptions.logLevel = 'off'
+        const client = new Anthropic(clientOptions)
 
         const model = resolveModelName(options.model, DEFAULT_CLAUDE_MODEL)
 

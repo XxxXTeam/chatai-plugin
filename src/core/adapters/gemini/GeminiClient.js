@@ -131,6 +131,7 @@ export class GeminiClient extends AbstractClient {
      * @returns {Promise<HistoryMessage & { usage: ModelUsage }>}
      */
     async _sendMessage(histories, apiKey, options) {
+        const sensitive = Array.isArray(options.historyUserContent)
         // 复用实例（按 apiKey 缓存），避免每个请求重复初始化 SDK
         const genAI = this._getGenAI(apiKey)
 
@@ -253,7 +254,7 @@ export class GeminiClient extends AbstractClient {
 
         const response = result.response
 
-        logger.info('[Gemini适配器] API响应:', JSON.stringify(response).substring(0, 300))
+        if (!sensitive) logger.info('[Gemini适配器] API响应:', JSON.stringify(response).substring(0, 300))
 
         if (!response) {
             throw new Error('API返回空响应')
@@ -276,7 +277,7 @@ export class GeminiClient extends AbstractClient {
                     textItem.text.includes('```') ||
                     textItem.text.includes('"name"'))
             ) {
-                const { cleanText, toolCalls: parsedToolCalls } = parseXmlToolCalls(textItem.text)
+                const { cleanText, toolCalls: parsedToolCalls } = parseXmlToolCalls(textItem.text, sensitive)
                 if (parsedToolCalls.length > 0) {
                     textItem.text = cleanText
                     toolCalls = [...toolCalls, ...parsedToolCalls]
@@ -318,6 +319,7 @@ export class GeminiClient extends AbstractClient {
      * @returns {Promise<AsyncGenerator<string, void, unknown>>}
      */
     async streamMessage(histories, options) {
+        const sensitive = Array.isArray(options.historyUserContent)
         const apiKey = await import('../../utils/helpers.js').then(m => m.getKey(this.apiKey, this.multipleKeyStrategy))
         // 支持自定义 baseUrl 和端点
         const customChatPath = this.endpoints?.chat || this.chatPath
@@ -439,7 +441,7 @@ export class GeminiClient extends AbstractClient {
                     try {
                         text = chunk.text()
                     } catch (err) {
-                        logger.warn(`[Gemini适配器] 流式分块文本解析失败: ${err.message}`)
+                        logger.warn(`[Gemini适配器] 流式分块文本解析失败: ${sensitive ? '详情已省略' : err.message}`)
                     }
                     if (text) {
                         yield { type: 'text', text }
@@ -449,7 +451,9 @@ export class GeminiClient extends AbstractClient {
                     try {
                         functionCalls = chunk.functionCalls?.() || []
                     } catch (err) {
-                        logger.warn(`[Gemini适配器] 流式分块工具调用解析失败: ${err.message}`)
+                        logger.warn(
+                            `[Gemini适配器] 流式分块工具调用解析失败: ${sensitive ? '详情已省略' : err.message}`
+                        )
                     }
                     for (const functionCall of functionCalls) {
                         toolCalls.push({
@@ -467,7 +471,7 @@ export class GeminiClient extends AbstractClient {
                     }
                 }
             } catch (err) {
-                logger.error(`[Gemini适配器] 流式响应中断: ${err.message}`)
+                logger.error(`[Gemini适配器] 流式响应中断: ${sensitive ? '详情已省略' : err.message}`)
             }
 
             // 无论流是否正常结束，都要吐出已收集到的工具调用

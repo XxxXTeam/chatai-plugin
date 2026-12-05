@@ -13,6 +13,7 @@
  * @property {boolean} [disableHistoryRead]
  * @property {HistoryMessage[]} [transientContextMessages] - 内部：每次请求置于历史前的临时背景，不持久化、不透传为 provider 顶层参数；create/工具续传保留
  * @property {boolean} [bymCacheTrace] - 内部：仅 BYM 的最终 Responses 脱敏指纹开关，不透传 provider
+ * @property {Array<Object>} [historyUserContent] - 内部：BYM 转发未展开的落盘正文；存在时不记录本轮的原始诊断和工具中间结果
  * @property {boolean} [disableHistorySave]
  * @property {string} [conversationId]
  * @property {string} [parentMessageId]

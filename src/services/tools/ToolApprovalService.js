@@ -404,7 +404,9 @@ class ToolApprovalService {
             const risk = this.classifyRisk(normalized.name, tool)
             normalized.identity = getToolIdentity(tool) || normalizedIdentity
             normalized.risk = risk
-            normalized.summary = this.summarizeArgs(normalized.args)
+            normalized.summary = Array.isArray(options.historyUserContent)
+                ? '[本轮参数不展示]'
+                : this.summarizeArgs(normalized.args)
 
             if (mode === 'ask') {
                 blockedResults.push(this.createToolResult(toolCall, normalized.name, 'ask 模式不执行工具'))

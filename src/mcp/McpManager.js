@@ -1733,6 +1733,7 @@ export class McpManager {
      * @returns {Promise} Tool result
      */
     async callTool(name, args, options = {}) {
+        const sensitive = options.sensitive === true
         const parsedIdentity = this.parseToolIdentity(name)
         this.assertToolIdentityMatch(name, options, parsedIdentity)
         if (parsedIdentity) {
@@ -1785,7 +1786,7 @@ export class McpManager {
         let detailRecorded = false
 
         const recordDetail = async ({ result, success, error, source = toolSource }) => {
-            if (detailRecorded || options.skipStats === true) return
+            if (sensitive || detailRecorded || options.skipStats === true) return
             detailRecorded = true
             try {
                 const { statsService } = await import('../services/stats/StatsService.js')
@@ -1809,6 +1810,7 @@ export class McpManager {
         }
 
         const addLog = ({ result, success, error, source = toolSource }) => {
+            if (sensitive) return
             this.addToolLog({
                 toolName: name,
                 arguments: sanitizeToolResultForLog(normalizedArgs),
@@ -1886,7 +1888,7 @@ export class McpManager {
             tool.isCustom ||
             tool.serverName === 'builtin' ||
             tool.serverName === 'custom-tools'
-        const allowCache = options.useCache && !(useBuiltin && isContextBoundMemoryTool(name))
+        const allowCache = !sensitive && options.useCache && !(useBuiltin && isContextBoundMemoryTool(name))
         const cacheScope = options.serverName || options.server_label || options.server_name || tool.serverName || ''
         if (allowCache) {
             const cacheKey = `${cacheScope}:${name}:${JSON.stringify(normalizedArgs)}`
@@ -1900,8 +1902,7 @@ export class McpManager {
         }
 
         try {
-            const argsPreview = this.truncateArgs(normalizedArgs)
-            logger.debug(`[MCP] Calling: ${name} ${argsPreview}`)
+            if (!sensitive) logger.debug(`[MCP] Calling: ${name} ${this.truncateArgs(normalizedArgs)}`)
             let result
             if (useBuiltin) {
                 // 没有请求上下文时显式传 null；BuiltinMcpServer 会创建隔离上下文，
@@ -1913,7 +1914,8 @@ export class McpManager {
                         : null)
                 result = await builtinMcpServer.callTool(name, normalizedArgs, builtinContext, {
                     skipStats: true,
-                    attemptId
+                    attemptId,
+                    ...(sensitive && { sensitive: true })
                 })
             } else {
                 const server = this.servers.get(tool.serverName)
@@ -1922,7 +1924,8 @@ export class McpManager {
                 }
                 result = await server.client.callTool(name, normalizedArgs, {
                     inputResponses: options.inputResponses,
-                    requestState: options.requestState
+                    requestState: options.requestState,
+                    ...(sensitive && { sensitive: true })
                 })
             }
 
@@ -1956,7 +1959,7 @@ export class McpManager {
                     this.servers.set(tool.serverName, { status: 'auth_required', config: server.config, tools: [] })
                 }
             }
-            logger.error(`[MCP] Tool call failed: ${name}`, error)
+            logger.error(`[MCP] Tool call failed: ${name}`, sensitive ? undefined : error)
             throw error
         }
     }

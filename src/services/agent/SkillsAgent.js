@@ -375,10 +375,10 @@ export class SkillsAgent {
             requirePermission: skill.requirePermission,
             permissionRequired: skill.permissionRequired,
             function: { name: skill.name, description: skill.description, parameters: skill.inputSchema },
-            run: async args => {
+            run: async (args, _context, { sensitive = false } = {}) => {
                 const startTime = Date.now()
                 try {
-                    const result = await this.execute(skill.identity || skill.name, args)
+                    const result = await this.execute(skill.identity || skill.name, args, sensitive)
                     return normalizeToolExecutionResult(result, {
                         toolName: skill.name,
                         duration: Date.now() - startTime
@@ -462,14 +462,14 @@ export class SkillsAgent {
         }
     }
 
-    async execute(skillName, args = {}) {
+    async execute(skillName, args = {}, sensitive = false) {
         const attemptStartedAt = Date.now()
         if (!this.initialized) await this.init()
 
         const skill = this.getSkill(skillName)
         if (!skill) {
             const reason = `技能 ${skillName} 不存在`
-            await this._recordRejectedExecution(skillName, args, reason, attemptStartedAt)
+            if (!sensitive) await this._recordRejectedExecution(skillName, args, reason, attemptStartedAt)
             return { content: [{ type: 'text', text: reason }], isError: true }
         }
 
@@ -481,7 +481,7 @@ export class SkillsAgent {
             tool: skill
         })
         if (!accessCheck.allowed) {
-            await this._recordRejectedExecution(skillName, args, accessCheck.reason, attemptStartedAt)
+            if (!sensitive) await this._recordRejectedExecution(skillName, args, accessCheck.reason, attemptStartedAt)
             return { content: [{ type: 'text', text: accessCheck.reason }], isError: true }
         }
 
@@ -514,26 +514,31 @@ export class SkillsAgent {
                     userId: this.userId,
                     groupId: this.groupId,
                     userPermission: this.userPermission,
-                    context: this.event ? { event: this.event, bot: this.bot || this.event.bot } : null
+                    context: this.event ? { event: this.event, bot: this.bot || this.event.bot } : null,
+                    ...(sensitive && { sensitive: true })
                 })
                 const result = await this._withTimeout(callPromise, timeout, skillName)
 
                 const resultIsError = isToolResultError(result)
-                this.executionLog.push({
-                    skill: skillName,
-                    args: filled,
-                    result,
-                    error: resultIsError ? result?.errorMessage || result?.error || '工具返回错误结果' : undefined,
-                    duration: Date.now() - startTime,
-                    success: !resultIsError,
-                    attempts: attempt,
-                    timestamp: Date.now()
-                })
+                if (!sensitive)
+                    this.executionLog.push({
+                        skill: skillName,
+                        args: filled,
+                        result,
+                        error: resultIsError ? result?.errorMessage || result?.error || '工具返回错误结果' : undefined,
+                        duration: Date.now() - startTime,
+                        success: !resultIsError,
+                        attempts: attempt,
+                        timestamp: Date.now()
+                    })
                 // 业务错误已由工具返回并记录，不按异常重试，直接交给模型自纠。
                 return result
             } catch (error) {
                 lastError = error
-                logger.error(`[SkillsAgent] 执行失败 (第${attempt}次): ${skillName}`, error.message)
+                logger.error(
+                    `[SkillsAgent] 执行失败 (第${attempt}次): ${skillName}`,
+                    sensitive ? undefined : error.message
+                )
 
                 // 最后一次失败，不再重试
                 if (attempt >= attempts) break
@@ -544,15 +549,16 @@ export class SkillsAgent {
         }
 
         // 所有尝试都失败
-        this.executionLog.push({
-            skill: skillName,
-            args: filled,
-            error: lastError?.message,
-            duration: Date.now() - startTime,
-            success: false,
-            attempts,
-            timestamp: Date.now()
-        })
+        if (!sensitive)
+            this.executionLog.push({
+                skill: skillName,
+                args: filled,
+                error: lastError?.message,
+                duration: Date.now() - startTime,
+                success: false,
+                attempts,
+                timestamp: Date.now()
+            })
         return { content: [{ type: 'text', text: `执行失败: ${lastError?.message}` }], isError: true }
     }
 
@@ -1017,12 +1023,13 @@ export function convertMcpTools(mcpTools, requestContext = null) {
                 description: tool.description,
                 parameters: tool.inputSchema || { type: 'object', properties: {} }
             },
-            async run(args) {
+            async run(args, _context, { sensitive = false } = {}) {
                 const startTime = Date.now()
                 try {
                     const result = await mcpManager.callTool(tool.name, args, {
                         context: requestContext,
-                        serverName: tool.serverName
+                        serverName: tool.serverName,
+                        ...(sensitive && { sensitive: true })
                     })
                     return normalizeToolExecutionResult(result, {
                         toolName: tool.name,
