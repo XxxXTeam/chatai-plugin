@@ -34,6 +34,47 @@ const logger = chatLogger
 /** 模型不匹配专用错误标识：与普通 API 错误区分，不重试直接换渠道 */
 const MODEL_MISMATCH = 'LLM_DELEGATOR_MODEL_MISMATCH'
 
+// History selection can omit either side of a tool exchange. Keep only pairs within the selected window.
+function pairDirectStreamHistory(history) {
+    const paired = []
+    for (let i = 0; i < history.length; i++) {
+        const message = history[i]
+        if (message.role === 'tool') continue
+        if (message.role !== 'assistant' || !Array.isArray(message.toolCalls) || !message.toolCalls.length) {
+            paired.push(message)
+            continue
+        }
+
+        const calls = message.toolCalls.filter(
+            call =>
+                typeof call?.id === 'string' &&
+                call.id.trim() &&
+                typeof call.function?.name === 'string' &&
+                call.function.name.trim()
+        )
+        const pending = new Set(calls.map(call => call.id))
+        const matched = new Set()
+        const results = []
+        while (history[i + 1]?.role === 'tool') {
+            const toolMessage = history[++i]
+            if (!Array.isArray(toolMessage.content)) continue
+            const content = []
+            for (const result of toolMessage.content) {
+                const id = result?.tool_call_id
+                if (!pending.delete(id)) continue
+                matched.add(id)
+                // Text-only filtering requires the content-part tag even on older stored results.
+                content.push(result.type === 'tool' ? result : { ...result, type: 'tool' })
+            }
+            if (content.length) results.push({ ...toolMessage, content })
+        }
+
+        const toolCalls = calls.filter(call => matched.delete(call.id))
+        if (toolCalls.length || message.content?.length) paired.push({ ...message, toolCalls }, ...results)
+    }
+    return paired
+}
+
 /**
  * 判断渠道是否支持指定模型。
  * 口径与 getBestChannel / getAvailableChannels 的 models 匹配一致（包含或通配符 `*`）；
@@ -183,7 +224,7 @@ function hasTextContent(response) {
  * @param {string} params.initialModel - 初始请求模型
  * @param {Object} [params.clientBaseOptions] - 基底客户端选项（不含渠道字段）
  * @param {Object} [params.requestOptions] - 请求选项模板（model/maxToken/temperature 等）
- * @param {Function} [params.resolveChannelPrompt] - (channel) => { systemPrompt, systemPromptConfig }
+ * @param {Function} [params.resolveChannelPrompt] - (channel) => { systemPrompt, systemPromptConfig, transientContextMessages? }
  * @param {Function} [params.resolveThinkingOptions] - (channel) => thinking 选项
  * @param {Function} [params.resolveToolChoiceForChannel] - (channel) => toolChoice
  * @param {Function} [params.resolveChannelForModel] - (model) => Promise<Object|null>，备选/主模型选渠
@@ -555,6 +596,9 @@ export async function delegateRequest(params) {
                     ...(promptState?.systemPromptConfig !== undefined
                         ? { systemPromptConfig: promptState.systemPromptConfig }
                         : {}),
+                    ...(Array.isArray(promptState?.transientContextMessages)
+                        ? { transientContextMessages: promptState.transientContextMessages }
+                        : {}),
                     ...(toolChoicePatch !== undefined ? { toolChoice: toolChoicePatch } : {}),
                     ...(currentChannel?.id
                         ? { promptCacheKey: PromptCacheService.getPromptCacheKey(currentChannel.id) }
@@ -568,7 +612,34 @@ export async function delegateRequest(params) {
                 const useStream = Boolean(finalOptions?.stream) && typeof currentClient.streamMessage === 'function'
                 let result
                 if (useStream) {
-                    const streamHistory = Array.isArray(userMessage) ? userMessage : [userMessage]
+                    const currentMessages = Array.isArray(userMessage) ? userMessage : [userMessage]
+                    const { transientContextMessages, prebuiltHistory, disableHistoryRead } = finalOptions
+                    // For ordinary chat, an explicit context array (even a channel override of []) opts in.
+                    // Forward only the caller's selected history; direct streams must not read or save history.
+                    const hasPreparedContext = Array.isArray(transientContextMessages)
+                    let streamHistory = currentMessages
+                    if (!lockChannel && (source === 'bym' || (source === 'chat' && hasPreparedContext))) {
+                        const selectedHistory =
+                            !disableHistoryRead && Array.isArray(prebuiltHistory)
+                                ? pairDirectStreamHistory(prebuiltHistory)
+                                : []
+                        const priorMessages = structuredClone([
+                            ...(hasPreparedContext ? transientContextMessages : []),
+                            ...selectedHistory
+                        ])
+                        const currentSnapshot = structuredClone(currentMessages)
+                        if (typeof currentClient.applyTextOnlyFilter === 'function') {
+                            const filteredCurrent = currentClient.applyTextOnlyFilter(currentSnapshot)
+                            if (currentSnapshot.length > 0 && filteredCurrent.length === 0) {
+                                // Do not let a background or old user message take over as the reply target.
+                                throw new Error('当前渠道仅支持文本，无法处理没有文本内容的消息')
+                            }
+                            streamHistory = [...currentClient.applyTextOnlyFilter(priorMessages), ...filteredCurrent]
+                        } else {
+                            streamHistory = [...priorMessages, ...currentSnapshot]
+                        }
+                    }
+
                     const stream = await currentClient.streamMessage(streamHistory, finalOptions)
                     const captureUsage = recordChatStreamUsage && !lockChannel && currentClient.name === 'openai'
                     let streamText = ''

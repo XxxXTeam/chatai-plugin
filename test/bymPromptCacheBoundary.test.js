@@ -115,26 +115,263 @@ for (const promptConfig of [
     })
 }
 
-test('ordinary chat preserves dynamicContext and personal tags through the real channel resolver', async () => {
-    const f = createBymFixture({
-        channel: { systemPromptConfig: { mode: 'inherit', prefix: 'PREFIX', suffix: 'SUFFIX' } }
+for (const stream of [false, true]) {
+    test(`ordinary group chat keeps the full system stable and sends current context separately (stream=${stream})`, async () => {
+        const f = createBymFixture({
+            directStream: stream,
+            channel: { systemPromptConfig: { mode: 'inherit', prefix: 'PREFIX', suffix: 'SUFFIX' } },
+            settings: {
+                'memory.enabled': true,
+                'memory.groupContext.enabled': true,
+                'context.autoContext.maxHistoryMessages': 1
+            }
+        })
+        for (const suffix of ['A', 'B']) {
+            f.state.history = [
+                user('OUTSIDE_HISTORY_WINDOW'),
+                {
+                    ...user(`HISTORY_${suffix}`),
+                    id: `history-${suffix}`,
+                    sender: { user_id: 'OTHER', card: 'Other Member' }
+                }
+            ]
+            f.state.memories = [{ id: 1, category: 'preference', content: `MEMORY_${suffix}`, confidence: 0.8 }]
+            f.state.groupMemory = {
+                userInfo: [`GROUP_MEMORY_${suffix}`],
+                topics: [`TOPIC_${suffix}`],
+                relations: [`RELATION_${suffix}`]
+            }
+            f.state.graph = `GRAPH_${suffix}`
+            f.state.skill = `SKILL_${suffix}`
+            f.state.tag = `\nTAG_${suffix}`
+            await f.send({
+                groupId: null,
+                stream,
+                message: `CURRENT_${suffix}`,
+                event: { ...event(`SENDER_${suffix}`), group_name: `ROOM_${suffix}` },
+                dynamicContext: `DYNAMIC_${suffix}`
+            })
+        }
+
+        assert.equal(f.wires.length, 2)
+        assert.equal(system(f.wires[0]), system(f.wires[1]), 'full system must not vary with turn context')
+        for (const [index, suffix] of ['A', 'B'].entries()) {
+            const payload = f.wires[index]
+            assert.match(system(payload), /PREFIX.*STATIC_PERSONA/s)
+            assert.match(system(payload), /STATIC_KNOWLEDGE.*SUFFIX/s)
+            assert.match(system(payload), /【本轮群聊背景】.*最后/s)
+            assert.equal(background(payload).length, 1)
+            const [info, history, current] = payload.input.filter(item => item.role === 'user')
+            assert.equal(info, background(payload)[0])
+            assert.equal(text(history), `[Other Member(OTHER)]: HISTORY_${suffix}`)
+            assert.equal(text(current), `[SENDER_${suffix}(SENDER_${suffix})]: CURRENT_${suffix}`)
+            assert.equal(payload.input.at(-1), current)
+            for (const marker of [
+                'MEMORY',
+                'GROUP_MEMORY',
+                'TOPIC',
+                'RELATION',
+                'GRAPH',
+                'SKILL',
+                'TAG',
+                'DYNAMIC',
+                'SENDER',
+                'ROOM',
+                'HISTORY'
+            ]) {
+                assert.ok(text(info).includes(`${marker}_${suffix}`), `${marker} must reach the background`)
+                assert.ok(!system(payload).includes(`${marker}_${suffix}`), `${marker} must stay out of the system`)
+            }
+            assert.match(text(info), /当前焦点.*"kind":"background"/s)
+            assert.ok(!JSON.stringify(payload).includes('OUTSIDE_HISTORY_WINDOW'))
+            assert.ok(!Object.hasOwn(payload, 'transientContextMessages'))
+        }
+        assert.equal(f.saves.filter(({ message }) => message.role === 'user').length, stream ? 0 : 2)
+        assert.ok(f.saves.every(({ message }) => !JSON.stringify(message).includes('【本轮群聊背景】')))
+        assert.equal(f.logs.length, 0)
     })
-    f.state.tag = '\nNORMAL_TAG'
-    f.state.skill = 'NORMAL_SKILL'
-    await f.send({ dynamicContext: 'NORMAL_DYNAMIC' })
-    const payload = f.wires[0]
-    for (const marker of ['NORMAL_DYNAMIC', 'NORMAL_TAG', 'NORMAL_SKILL', 'SENDER_A', 'PREFIX', 'SUFFIX']) {
-        assert.ok(system(payload).includes(marker), marker)
-    }
-    assert.ok(
-        f.resolverStates[0].alternate.includes('NORMAL_DYNAMIC'),
-        'fallback resolver must retain dynamic context too'
-    )
-    assert.ok(f.resolverStates[0].alternate.includes('NORMAL_TAG'))
-    assert.equal(background(payload).length, 0)
-    assert.ok(!system(payload).includes('【本轮群聊背景】'))
-    assert.equal(f.logs.length, 0)
+}
+
+test('BYM direct stream carries the tool pair selected by ChatService', async () => {
+    const id = 'call_selected_history'
+    const f = createBymFixture({
+        directStream: true,
+        history: [
+            user('EARLIER_QUESTION'),
+            {
+                role: 'assistant',
+                content: [],
+                toolCalls: [{ id, type: 'function', function: { name: 'fixture_tool', arguments: '{}' } }]
+            },
+            {
+                role: 'tool',
+                content: [{ type: 'tool', name: 'fixture_tool', tool_call_id: id, content: 'HISTORICAL_TOOL_RESULT' }]
+            }
+        ]
+    })
+    await f.send({ mode: 'bym', source: 'bym', stream: true, dynamicContext: 'STREAM_BACKGROUND' })
+    assert.equal(f.wires.length, 1)
+    const [wire] = f.wires
+    assert.match(text(background(wire)[0]), /STREAM_BACKGROUND/)
+    const [call, result, current] = wire.input.slice(-3)
+    assert.equal(call.type, 'function_call')
+    assert.equal(result.type, 'function_call_output')
+    assert.equal(call.call_id, result.call_id)
+    assert.match(JSON.stringify(result), /HISTORICAL_TOOL_RESULT/)
+    assert.match(text(current), /CURRENT/)
+    assert.equal(f.saves.length, 0)
 })
+
+for (const success of [true, false]) {
+    test(`ordinary group background reaches the SDK but not usage details (success=${success})`, async () => {
+        const f = createBymFixture({ settings: { 'memory.enabled': true }, history: [user('RETAINED_HISTORY')] })
+        const privateMemory = 'SYNTHETIC_PRIVATE_MEMORY_FOR_USAGE_BOUNDARY'
+        const question = '【本轮群聊背景】\nA real user question, not injected context'
+        f.state.systemPrompt = 'STATIC_PERSONA '.repeat(50)
+        f.state.memories = [{ id: 1, category: 'preference', content: privateMemory, confidence: 0.8 }]
+        if (!success)
+            f.state.provider = () => {
+                throw new Error('synthetic provider rejection')
+            }
+
+        const send = f.send({ message: question, skipStats: false, debugMode: true })
+        if (success) {
+            const result = await send
+            assert.equal(result.debugInfo.request.messagesCount, 4)
+            assert.equal(result.debugInfo.request.messagesStructure.length, 4)
+            assert.ok(!result.debugInfo.request.systemPromptFull.includes(privateMemory))
+        } else {
+            await assert.rejects(send, /synthetic provider rejection/)
+        }
+
+        assert.ok(f.wires.length > 0)
+        for (const payload of f.wires) {
+            assert.ok(system(payload).length > 500)
+            assert.ok(!system(payload).includes(privateMemory))
+            assert.equal(background(payload).length, 1)
+            assert.ok(text(background(payload)[0]).includes(privateMemory))
+            assert.ok(text(payload.input.at(-1)).includes(question))
+        }
+        assert.equal(f.apiStats.length, 1)
+        assert.ok(
+            f.apiStats[0].messages.some(message => text(message).includes(privateMemory)),
+            'token estimation input'
+        )
+        const [row] = f.apiStats
+        assert.ok(!JSON.stringify(row.request).includes(privateMemory), 'transient memory reached request details')
+        assert.deepEqual(
+            Array.from(row.request.messages, message => message.role),
+            ['system', 'user', 'user']
+        )
+        assert.ok(text(row.request.messages[1]).includes('RETAINED_HISTORY'))
+        assert.ok(text(row.request.messages[2]).includes(question))
+        assert.equal(row.success, success)
+        if (!success) assert.match(row.error, /synthetic provider rejection/)
+    })
+}
+
+for (const [label, options, sender] of [
+    ['private chat', { groupId: null, event: { user_id: 'private_user' } }, null],
+    ['memory', { source: 'memory' }, 'SENDER_A'],
+    // NLSchedulerService passes a group ID and mode='chat' but no event or source.
+    ['scheduler', { event: undefined, mode: 'chat' }, '用户fixture-user']
+]) {
+    test(`${label} preserves dynamicContext and personal tags in the resolved system`, async () => {
+        const f = createBymFixture({
+            channel: { systemPromptConfig: { mode: 'inherit', prefix: 'PREFIX', suffix: 'SUFFIX' } }
+        })
+        f.state.tag = '\nNORMAL_TAG'
+        f.state.skill = 'NORMAL_SKILL'
+        await f.send({ ...options, dynamicContext: 'NORMAL_DYNAMIC' })
+        const payload = f.wires[0]
+        for (const marker of ['NORMAL_DYNAMIC', 'NORMAL_TAG', 'NORMAL_SKILL', 'PREFIX', 'SUFFIX']) {
+            assert.ok(system(payload).includes(marker), marker)
+        }
+        if (sender) assert.ok(system(payload).includes(sender))
+        else assert.ok(!system(payload).includes('当前对话环境'))
+        assert.ok(f.resolverStates[0].alternate.includes('NORMAL_DYNAMIC'))
+        assert.ok(f.resolverStates[0].alternate.includes('NORMAL_TAG'))
+        assert.equal(background(payload).length, 0)
+        assert.ok(!system(payload).includes('【本轮群聊背景】'))
+        assert.equal(f.logs.length, 0)
+    })
+}
+
+test('ordinary group chat honors global override of context collected before it', async () => {
+    const f = createBymFixture({
+        settings: {
+            'memory.enabled': true,
+            'context.globalPromptMode': 'override',
+            'context.globalSystemPrompt': 'GLOBAL_OVERRIDE'
+        }
+    })
+    f.state.memories = [{ id: 1, category: 'preference', content: 'SUPPRESSED_MEMORY', confidence: 0.8 }]
+    f.state.graph = 'SUPPRESSED_GRAPH'
+    f.state.skill = 'POST_OVERRIDE_SKILL'
+    await f.send({ dynamicContext: 'POST_OVERRIDE_DYNAMIC' })
+    const payload = f.wires[0]
+    assert.match(system(payload), /^GLOBAL_OVERRIDE/)
+    assert.doesNotMatch(JSON.stringify(payload), /SUPPRESSED_MEMORY|SUPPRESSED_GRAPH|STATIC_PERSONA|STATIC_KNOWLEDGE/)
+    assert.equal(background(payload).length, 1)
+    assert.match(text(background(payload)[0]), /POST_OVERRIDE_SKILL.*POST_OVERRIDE_DYNAMIC/s)
+})
+
+const replacePrompt = { mode: 'replace', override: 'CHANNEL_OVERRIDE', target: 'instructions' }
+const disablePrompt = { mode: 'disable' }
+const inheritPrompt = { mode: 'inherit', suffix: 'INHERIT_SUFFIX' }
+for (const [initial, reserve] of [
+    [inheritPrompt, replacePrompt],
+    [inheritPrompt, disablePrompt],
+    [disablePrompt, inheritPrompt]
+]) {
+    test(`ordinary group chat reselects its background per attempt (${initial.mode} -> ${reserve.mode})`, async () => {
+        const f = createBymFixture({
+            channel: { systemPromptConfig: initial },
+            alternativeChannels: [
+                {
+                    id: 'reserve',
+                    name: 'Reserve',
+                    adapterType: 'openai',
+                    apiInterface: 'responses',
+                    models: ['reserve-model'],
+                    systemPromptConfig: reserve
+                }
+            ],
+            settings: { 'llm.fallback': { enabled: true, models: ['reserve-model'], maxRetries: 1, emptyRetries: 0 } }
+        })
+        f.state.provider = ({ model }) => {
+            if (model === 'fixture-model') throw new Error('synthetic provider failure')
+            return f.response()
+        }
+        f.state.skill = 'CHANNEL_TEST_SKILL'
+        f.state.tag = '\nCHANNEL_TEST_TAG'
+        await f.send({ dynamicContext: 'CHANNEL_TEST_DYNAMIC' })
+
+        assert.deepEqual(
+            f.wires.map(payload => payload.model),
+            ['fixture-model', 'fixture-model', 'reserve-model']
+        )
+        for (const payload of f.wires) {
+            const mode = (payload.model === 'reserve-model' ? reserve : initial).mode
+            const wireSystem = system(payload)
+            assert.ok(!wireSystem.includes('CHANNEL_TEST_DYNAMIC'))
+            if (mode === 'inherit') {
+                assert.match(wireSystem, /STATIC_PERSONA.*INHERIT_SUFFIX/s)
+                assert.equal(background(payload).length, 1)
+                assert.match(text(background(payload)[0]), /CHANNEL_TEST_SKILL.*CHANNEL_TEST_DYNAMIC/s)
+                if (initial.mode === 'inherit') assert.match(text(background(payload)[0]), /CHANNEL_TEST_TAG/)
+            } else {
+                assert.equal(wireSystem, mode === 'replace' ? 'CHANNEL_OVERRIDE' : '')
+                assert.equal(background(payload).length, 0)
+                assert.doesNotMatch(
+                    JSON.stringify(payload),
+                    /CHANNEL_TEST_SKILL|CHANNEL_TEST_DYNAMIC|CHANNEL_TEST_TAG|当前焦点/
+                )
+            }
+            assert.match(text(payload.input.at(-1)), /CURRENT/)
+        }
+    })
+}
 
 for (const disableHistoryRead of [false, true]) {
     test(`internal options survive create and inject background once without persistence (skipHistory=${disableHistoryRead})`, async () => {
@@ -208,6 +445,34 @@ function toolFixture(options = {}) {
     return f
 }
 
+test('ordinary group chat retains the actual reply target through capped tool continuation', async () => {
+    const f = toolFixture({
+        settings: { 'context.autoContext.maxHistoryMessages': 2 },
+        history: [user('PREVIOUS_TURN')]
+    })
+    await f.send({ message: 'CURRENT_TOOL_REQUEST', dynamicContext: 'TOOL_BACKGROUND' })
+
+    assert.equal(f.wires.length, 4)
+    assert.ok(JSON.stringify(f.wires[0]).includes('PREVIOUS_TURN'))
+    assert.ok(f.reads.every(args => args[2] === 2))
+    for (const [index, payload] of f.wires.entries()) {
+        assert.equal(background(payload).length, 1)
+        assert.match(text(background(payload)[0]), /TOOL_BACKGROUND/)
+        assert.equal(payload.tools[0].name, 'fixture_tool')
+        const users = payload.input.filter(item => item.role === 'user' && item !== background(payload)[0])
+        assert.equal(text(users.at(-1)), '[SENDER_A(SENDER_A)]: CURRENT_TOOL_REQUEST')
+        if (index > 0) {
+            assert.equal(users.length, 1)
+            const [call, result] = payload.input.slice(-2)
+            assert.equal(call.type, 'function_call')
+            assert.equal(result.type, 'function_call_output')
+            assert.equal(result.call_id, call.call_id)
+        }
+    }
+    assert.equal(f.saves.filter(({ message }) => message.role === 'user').length, 1)
+    assert.ok(f.saves.every(({ message }) => !JSON.stringify(message).includes('TOOL_BACKGROUND')))
+})
+
 for (const stream of [false, true]) {
     test(`ordinary group chat without history keeps only current tool exchanges (stream=${stream})`, async () => {
         const f = toolFixture({
@@ -224,7 +489,11 @@ for (const stream of [false, true]) {
         assert.ok(f.saves.every(({ conversationId }) => conversationId === 'group:fixture-group'))
         for (const [index, payload] of f.wires.entries()) {
             const expected = index < 4 ? 'CURRENT_TURN' : 'NEXT_TURN'
-            assert.deepEqual(payload.input.filter(item => item.role === 'user').map(text), [expected])
+            assert.equal(background(payload).length, 1)
+            assert.deepEqual(
+                payload.input.filter(item => item.role === 'user' && item !== background(payload)[0]).map(text),
+                [expected]
+            )
             const calls = payload.input.filter(item => item.type === 'function_call')
             const results = payload.input.filter(item => item.type === 'function_call_output')
             assert.equal(calls.length, index % 4)
@@ -297,11 +566,11 @@ for (const stream of [false, true]) {
         }
     }
 
-    test(`ordinary requests without transient background retain existing capped behavior (stream=${stream})`, async () => {
+    test(`private requests without transient background retain existing capped behavior (stream=${stream})`, async () => {
         const f = toolFixture()
-        await f.send({ message: 'ORDINARY_REQUEST', stream })
+        await f.send({ message: 'PRIVATE_REQUEST', stream, groupId: null, event: { user_id: 'private_user' } })
         assert.equal(f.wires.length, 4)
-        assert.ok(text(f.wires[1].input.filter(item => item.role === 'user').at(-1)).includes('ORDINARY_REQUEST'))
+        assert.ok(text(f.wires[1].input.filter(item => item.role === 'user').at(-1)).includes('PRIVATE_REQUEST'))
         assert.equal(f.wires[2].input.filter(item => item.role === 'user').length, 0)
         assert.equal(f.wires[3].input.filter(item => item.role === 'user').length, 0)
         assert.ok(f.wires.every(payload => background(payload).length === 0))
@@ -353,7 +622,8 @@ for (const settings of [
         assert.equal(f.reads.length, 0)
         assert.equal(f.selectedReads.length, 0)
         for (const [index, payload] of f.wires.entries()) {
-            const users = payload.input.filter(item => item.role === 'user')
+            assert.equal(background(payload).length, 1)
+            const users = payload.input.filter(item => item.role === 'user' && item !== background(payload)[0])
             assert.equal(users.length, 1)
             assert.ok(text(users[0]).includes('CURRENT_REQUEST'))
             assert.ok(!JSON.stringify(payload).includes('OLD_HISTORY'))

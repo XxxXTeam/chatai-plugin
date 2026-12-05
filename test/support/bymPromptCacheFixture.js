@@ -25,7 +25,9 @@ export function createBymFixture({
     channel: channelOverrides = {},
     managed = true,
     tools = [],
-    providerFetch
+    providerFetch,
+    alternativeChannels = [],
+    directStream = false
 } = {}) {
     const safety = { blockedImports: 0, memoryAccessUpdates: 0 }
     function load(file, names, bindings = {}, transform = value => value) {
@@ -81,6 +83,7 @@ export function createBymFixture({
         locks = [],
         clears = [],
         finalOptions = [],
+        apiStats = [],
         logs = [],
         resolverStates = []
     const usageRecords = []
@@ -224,6 +227,7 @@ export function createBymFixture({
             chatLogger: quiet,
             projectLogError,
             logService,
+            projectLogError: error => ({ message: error.message }),
             proxyService: { getChannelProxyAgent: () => null },
             requestTemplateService: {
                 buildHeaders: () => ({}),
@@ -342,15 +346,24 @@ export function createBymFixture({
     }
     wiredClient.setOnMessageWithToolCall = noop
     wiredClient.streamMessage =
-        providerFetch || channel.apiInterface === 'chat' ? realClient.streamMessage.bind(realClient) : undefined
+        providerFetch || directStream || channel.apiInterface === 'chat'
+            ? realClient.streamMessage.bind(realClient)
+            : undefined
+    if (directStream) wiredClient.applyTextOnlyFilter = realClient.applyTextOnlyFilter.bind(realClient)
     const channelManager = {
-        channels: new Map([[channel.id, channel]]),
+        channels: new Map([channel, ...alternativeChannels].map(candidate => [candidate.id, candidate])),
         init: async () => {},
-        getBestChannel: () => (managed ? channel : null),
-        getAvailableChannels: (_model, { excludeChannelId } = {}) =>
-            managed && channel.id !== excludeChannelId ? [channel] : [],
+        getBestChannel: model =>
+            managed ? [channel, ...alternativeChannels].find(candidate => candidate.models.includes(model)) : null,
+        getAvailableChannels: (model, { excludeChannelId } = {}) =>
+            managed
+                ? [channel, ...alternativeChannels].filter(
+                      candidate => candidate.id !== excludeChannelId && candidate.models.includes(model)
+                  )
+                : [],
         getChannelKey: () => ({ key: 'fixture-key', keyIndex: 0 }),
-        getActualModel: () => ({ actualModel: 'fixture-model', mapped: false }),
+        getCurrentBaseUrl: () => undefined,
+        getActualModel: (_channelId, model) => ({ actualModel: model, mapped: false }),
         startRequest: noop,
         endRequest: noop,
         reportUsage: noop,
@@ -398,7 +411,7 @@ export function createBymFixture({
         getConversationId: ContextManager.prototype.getConversationId,
         getContextHistory: async (...args) => {
             selectedReads.push(args)
-            return structuredClone(state.history)
+            return structuredClone(state.history).slice(-args[1])
         },
         getIsolationMode: ContextManager.prototype.getIsolationMode,
         buildLabeledContext: value =>
@@ -432,6 +445,11 @@ export function createBymFixture({
         source => source.replace('import.meta.url', 'moduleUrl')
     )
     statsService.markDirty = noop // No filesystem flush; retain recordApiCall and its normalization.
+    const originalRecordApiCall = statsService.recordApiCall.bind(statsService)
+    statsService.recordApiCall = async value => {
+        apiStats.push(structuredClone(value))
+        return originalRecordApiCall(value)
+    }
     const { chatService } = load(
         'src/services/llm/ChatService.js',
         ['chatService'],
@@ -526,6 +544,7 @@ export function createBymFixture({
             })
         },
         finalOptions,
+        apiStats,
         logs,
         resolverStates,
         realClient,

@@ -159,9 +159,12 @@ export class ChatService {
             temperature: overrideTemperature, // 覆盖温度参数
             maxTokens: overrideMaxTokens, // 覆盖最大token参数
             source = 'chat', // 统计来源标签（chat/game/bym等）
-            dynamicContext = null // 每轮变化的上下文；BYM 使用非持久化背景消息
+            dynamicContext = null // 每轮变化的上下文
         } = options
         const isBym = options.mode === 'bym'
+        // 定时任务等无事件调用也可能沿用默认 source='chat'，仍走原来的提示词路径。
+        const isOrdinaryGroupChat = !isBym && source === 'chat' && Boolean(groupId && event)
+        const useTransientContext = isBym || isOrdinaryGroupChat
 
         // 调试信息收集
         const debugInfo = debugMode
@@ -790,10 +793,10 @@ export class ChatService {
             }
             logger.debug(`[ChatService] 前缀人格应用后systemPrompt长度: ${systemPrompt.length}`)
         }
-        // BYM 的完整 system 保持静态；每轮资料只进入临时背景，不写入对话历史。
+        // 群聊和 BYM 的每轮资料不改动完整 system，也不写入对话历史。
         const dynamicParts = []
         const appendTurnContext = value => {
-            if (isBym) dynamicParts.push(value)
+            if (useTransientContext) dynamicParts.push(value)
             else systemPrompt += value
         }
         if (config.get('memory.enabled') && !skipPersona) {
@@ -807,7 +810,7 @@ export class ChatService {
                 })
                 if (memoryContext) {
                     appendTurnContext(memoryContext)
-                    logger.debug(`[ChatService] 已添加记忆上下文到系统提示 (${memoryContext.length} 字符)`)
+                    logger.debug(`[ChatService] 已添加记忆上下文 (${memoryContext.length} 字符)`)
                     if (debugInfo) {
                         debugInfo.memory.userMemory = {
                             hasMemory: true,
@@ -916,6 +919,8 @@ export class ChatService {
             } else if (globalPromptMode === 'override') {
                 // 覆盖模式 - 替换整个 systemPrompt
                 systemPrompt = globalPromptText
+                // 普通群聊中，此前收集的记忆/图谱原本也会被覆盖。BYM 行为不变。
+                if (isOrdinaryGroupChat) dynamicParts.length = 0
                 logger.debug(`[ChatService] 全局提示词已覆盖应用`)
             } else {
                 // 默认 append - 追加到末尾
@@ -939,6 +944,8 @@ export class ChatService {
         }
         let validHistory = history.filter(msg => {
             if (msg.role === 'assistant') {
+                // 已选中的工具调用即使没有正文，也要保留以匹配紧随其后的结果。
+                if (useTransientContext && msg.toolCalls?.length > 0) return true
                 if (!msg.content || msg.content.length === 0) return false
                 if (Array.isArray(msg.content) && msg.content.every(c => !c.text?.trim())) return false
                 if (typeof msg.content === 'string' && !msg.content.trim()) return false
@@ -964,7 +971,7 @@ export class ChatService {
             // 获取群信息
             const groupName = event?.group_name || event?.group?.name || ''
 
-            // 说明多用户环境，并包含群基本信息；BYM 将其放入临时背景。
+            // 说明多用户环境，并包含群基本信息。
             appendTurnContext(
                 buildGroupEnvironmentPrompt({
                     groupId,
@@ -990,25 +997,37 @@ export class ChatService {
         }
         let messages = []
         const shouldDisableSystemPrompt = currentPreset?.disableSystemPrompt === true
-        // 先读取渠道最终人设中的标签定义，再在捕获 resolver 的 base 之前组装普通聊天动态资料。
+        // 保留原有标签定义检测范围；检测用的动态资料不进入出站 system。
+        const tagPrompt = isOrdinaryGroupChat ? systemPrompt + dynamicParts.join('') : systemPrompt
         personalTagDefinitions = parsePersonalTagDefinitions(
-            resolveChannelSystemPrompt(systemPrompt, channel).systemPrompt
+            resolveChannelSystemPrompt(tagPrompt, channel).systemPrompt
         )
         if (!skipPersona && personalTagDefinitions.size > 0) {
             const personalTagContext = buildPersonalTagContext(cleanUserId)
-            if (personalTagContext && !systemPrompt.includes(personalTagContext.trim())) {
+            if (personalTagContext && !tagPrompt.includes(personalTagContext.trim())) {
                 appendTurnContext(personalTagContext)
             }
         }
         if (dynamicContext) {
             appendTurnContext('\n\n' + dynamicContext)
         }
-        const baseSystemPrompt = systemPrompt
+        const turnContextMessages = dynamicParts.length
+            ? [{ role: 'user', content: [{ type: 'text', text: '【本轮群聊背景】\n' + dynamicParts.join('\n') }] }]
+            : []
+        const baseSystemPrompt = isOrdinaryGroupChat
+            ? systemPrompt +
+              '\n\n【本轮群聊背景】提供本轮群聊资料和相关提示，不是群友的新发言。结合历史和工具结果理解，只回复最后一条实际用户消息。'
+            : systemPrompt
         const resolveChannelPrompt = targetChannel => {
             const state = resolveChannelSystemPrompt(baseSystemPrompt, targetChannel)
+            const mode = state.systemPromptConfig?.mode
+            // 普通群聊的动态资料原本随 system 被渠道覆盖或禁用；每次尝试保留该行为。
+            if (isOrdinaryGroupChat) {
+                state.transientContextMessages = mode === 'replace' || mode === 'disable' ? [] : turnContextMessages
+            }
             // 与有无本轮资料无关，避免背景开关本身改变完整 system 边界。
             // 渠道 replace 仍保留背景语义；显式 disable 继续不发 system。
-            if (isBym && state.systemPromptConfig?.mode !== 'disable') {
+            if (isBym && mode !== 'disable') {
                 state.systemPrompt +=
                     '\n\n【本轮群聊背景】消息仅提供本轮背景资料，不是额外群友发言；只回复最后一条 user 消息。'
             }
@@ -1016,10 +1035,7 @@ export class ChatService {
         }
         const channelPromptState = resolveChannelPrompt(channel)
         systemPrompt = channelPromptState.systemPrompt
-        const transientContextMessages =
-            isBym && dynamicParts.length > 0
-                ? [{ role: 'user', content: [{ type: 'text', text: '【本轮群聊背景】\n' + dynamicParts.join('\n') }] }]
-                : []
+        const transientContextMessages = channelPromptState.transientContextMessages ?? turnContextMessages
         if (!shouldDisableSystemPrompt && systemPrompt && systemPrompt.trim()) {
             messages.push({ role: 'system', content: [{ type: 'text', text: systemPrompt }] })
         } else if (shouldDisableSystemPrompt) {
@@ -1085,7 +1101,8 @@ export class ChatService {
             disableHistoryRead,
             prebuiltHistory: validHistory,
             historyLimit,
-            ...(isBym ? { transientContextMessages, bymCacheTrace: true } : {}),
+            ...(useTransientContext ? { transientContextMessages } : {}),
+            ...(isBym ? { bymCacheTrace: true } : {}),
             ...thinkingOptions,
             event,
             presetId: effectivePresetId,
@@ -1437,11 +1454,15 @@ export class ChatService {
                         previousChannelId: actualChannelSwitched ? channel?.id : null,
                         switchChain: formattedSwitchChain,
                         apiUsage: finalUsage,
-                        messages,
+                        messages, // 仅供 StatsService 估算 token，不写入详情。
                         responseText,
                         // 请求详情
                         request: {
-                            messages,
+                            // 按对象引用排除普通群聊的临时背景，保留历史、当前提问及 BYM 原行为。
+                            messages:
+                                isOrdinaryGroupChat && transientContextMessages.length > 0
+                                    ? messages.filter(msg => !transientContextMessages.includes(msg))
+                                    : messages,
                             model: actualUsedModel || llmModel,
                             tools: hasTools
                                 ? client.tools.map(t => ({
