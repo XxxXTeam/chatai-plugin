@@ -27,6 +27,7 @@ import {
 } from '../storage/PersonalTagService.js'
 import { statsService } from '../stats/StatsService.js'
 import { formatUsageSwitchChain } from '../stats/UsageSwitchChain.js'
+import { projectLogError } from '../stats/LogMetadata.js'
 import { enforceMaxCharacters } from '../../utils/common.js'
 import { resolveConfiguredToolChoice } from '../tools/ToolChoiceService.js'
 import { resolveThinkingOptions as resolveConfiguredThinkingOptions } from './ThinkingOptions.js'
@@ -1435,13 +1436,23 @@ export class ChatService {
             const routeFailure = routeTrace?.switchChain.at(-1)
             const routeError = routeFailure?.type === 'failure' ? routeFailure.reason : null
             const requestSuccess = replyUsable && !routeError
+            // Never copy lastError.message here: an unstructured upstream error can echo the request.
+            const routeErrorLabel = {
+                'no-channel': '没有支持该模型的可用渠道',
+                'model-mismatch': '渠道不支持该模型，已跳过',
+                'content-filter': '模型回复被内容过滤',
+                timeout: '模型请求超时',
+                network: '模型请求网络错误',
+                auth: '上游认证失败',
+                quota: '上游额度不足或触发限流',
+                server: '上游服务异常'
+            }[routeError]
             const errorMessage = requestSuccess
                 ? null
                 : routeError === 'no-usable-response'
-                  ? '模型未返回可用回复'
-                  : (typeof routeError === 'string' && routeError !== 'unknown' ? routeError : null) ||
-                    lastError?.message ||
-                    '未知错误'
+                  ? '模型未返回可用回复' +
+                    (routeTrace.priorUsageError ? `；最近一次上游错误：${routeTrace.priorUsageError}` : '')
+                  : routeTrace?.usageError || routeErrorLabel || '模型请求失败'
             const routeStats = {
                 channelId: usedChannelForStats?.id ?? null,
                 channelName: usedChannelForStats?.name ?? null,
@@ -1489,9 +1500,14 @@ export class ChatService {
             // 记录统计（使用统一入口）
             try {
                 const requestDuration = Date.now() - requestStartTime
+                const errorMetadata = requestSuccess ? null : projectLogError(lastError)
                 if (!skipStats)
                     await statsService.recordApiCall({
                         ...routeStats,
+                        usageError:
+                            !requestSuccess && (routeTrace?.usageError || routeTrace?.priorUsageError)
+                                ? errorMessage
+                                : null,
                         channelId: routeStats.channelId || `no-channel-${llmModel}`,
                         channelName: routeStats.channelName || `无渠道(${llmModel})`,
                         keyName: keyInfo.keyName || '',
@@ -1509,7 +1525,7 @@ export class ChatService {
                                 isOrdinaryGroupChat && transientContextMessages.length > 0
                                     ? messages.filter(msg => !transientContextMessages.includes(msg))
                                     : messages,
-                            model: routeStats.effectiveModel || routeStats.model || actualUsedModel || llmModel,
+                            model: routeStats.effectiveModel || routeStats.model || llmModel,
                             tools: hasTools
                                 ? client.tools.map(t => ({
                                       name: t.name,
@@ -1524,8 +1540,8 @@ export class ChatService {
                         response: !requestSuccess
                             ? {
                                   error: errorMessage,
-                                  code: lastError?.code || lastError?.status || null,
-                                  type: lastError?.type || lastError?.name || null,
+                                  code: errorMetadata.code ?? errorMetadata.status ?? null,
+                                  type: errorMetadata.type ?? null,
                                   contents: finalResponse
                               }
                             : null

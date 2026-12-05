@@ -602,6 +602,8 @@ class StatsService {
                 duration,
                 success,
                 error,
+                // Only the opt-in provider diagnostic has been checked against the outgoing request.
+                usageError: !success ? options.usageError : null,
                 retryCount,
                 channelSwitched,
                 fallbackUsed,

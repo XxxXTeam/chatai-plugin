@@ -5,7 +5,10 @@ import crypto from 'node:crypto'
 import test from 'node:test'
 import { buildGroupAttention } from '../src/services/llm/GroupAttention.js'
 import { formatUsageSwitchChain } from '../src/services/stats/UsageSwitchChain.js'
+import { projectLogError } from '../src/services/stats/LogMetadata.js'
 import { createBymFixture, event } from './support/bymPromptCacheFixture.js'
+import { EMPTY_USAGE_REPLY, formatUsageProviderError } from '../src/services/stats/UsageFailure.js'
+import { USAGE_REQUEST_SNAPSHOT } from '../src/core/adapters/providerAttempt.js'
 import {
     getChannelConfigSignature,
     isRealDelegateSuccessSource
@@ -164,6 +167,9 @@ export function createCacheRoundTripFixture({
     }
     const LlmService = { getModel: () => model, createClient: async () => client }
     const { delegateRequest } = load('src/services/llm/LlmDelegator.js', ['delegateRequest'], {
+        formatUsageProviderError,
+        USAGE_REQUEST_SNAPSHOT,
+        EMPTY_USAGE_REPLY,
         chatLogger: quiet,
         config,
         channelManager,
@@ -207,6 +213,7 @@ export function createCacheRoundTripFixture({
         channelManager,
         delegateRequest,
         formatUsageSwitchChain,
+        projectLogError,
         PromptCacheService,
         buildGroupEnvironmentPrompt: () => '',
         buildGroupAttention,

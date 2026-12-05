@@ -266,7 +266,8 @@ for (const success of [true, false]) {
         assert.ok(text(row.request.messages[1]).includes('RETAINED_HISTORY'))
         assert.ok(text(row.request.messages[2]).includes(question))
         assert.equal(row.success, success)
-        if (!success) assert.match(row.error, /synthetic provider rejection/)
+        // Unstructured errors can contain request data and are not copied to usage details.
+        if (!success) assert.equal(row.error, '模型请求失败')
     })
 }
 
