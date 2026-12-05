@@ -2,12 +2,14 @@
  * 记忆模块共享 LLM 调用辅助函数
  * 消除 MemoryExtractor 和 MemorySummarizer 中的重复 callLLM 实现
  */
-import { chatLogger } from '../../core/utils/logger.js'
+import { randomUUID } from 'node:crypto'
+import config, { isValidMemoryMaxOutputTokens } from '../../../config/config.js'
+import { ENFORCE_MEMORY_OUTPUT_LIMIT } from '../../core/adapters/providerAttempt.js'
 import { resolveClientTemperature } from '../llm/TemperatureResolver.js'
 import { delegateRequest } from '../llm/LlmDelegator.js'
+import { statsService } from '../stats/StatsService.js'
+import { formatUsageSwitchChain } from '../stats/UsageSwitchChain.js'
 import { memoryLlmScheduler } from './MemoryLlmScheduler.js'
-
-const logger = chatLogger
 
 /**
  * 从各协议客户端的响应对象中提取文本。
@@ -88,45 +90,96 @@ export async function extractMemoryLLMText(response) {
  * @param {number} [options.timeoutMs] - 单请求超时（默认 memory.llmTimeoutMs）
  * @returns {Promise<string>} LLM 响应文本
  */
-export async function callMemoryLLM(llmClient, prompt, options = {}) {
-    const { maxTokens = 1000, temperature = 0.3, caller = 'MemoryLLM', scopeKey = null, timeoutMs = null } = options
-
-    if (!llmClient) {
-        throw new Error('LLM client not configured')
-    }
-    if (
-        typeof llmClient._channelInfo?.id !== 'string' ||
-        (typeof llmClient.sendMessage !== 'function' && typeof llmClient.sendMessageWithHistory !== 'function')
-    ) {
+export async function sendMemoryLlm(llmClient, userMessage, requestOptions, options = {}) {
+    const {
+        caller = 'MemoryLLM',
+        source = '记忆总结',
+        userId,
+        groupId,
+        scopeKey = null,
+        timeoutMs = memoryLlmScheduler.getTimeoutMs()
+    } = options
+    if (typeof llmClient?._channelInfo?.id !== 'string' || typeof llmClient.sendMessage !== 'function') {
         throw new Error('[MemoryLLM] 非内部客户端无法委托调度，请使用 LlmService.getChatClient 构造客户端')
     }
+    const initialModel = requestOptions.model || llmClient._channelInfo.model
+    const configuredFallback = config.get('memory.summaryFallbackModel')
+    const fallback = typeof configuredFallback === 'string' ? configuredFallback.trim() : ''
+    const maxOutputTokens = config.get('memory.maxOutputTokens')
+    const overrideOutputLimit = isValidMemoryMaxOutputTokens(maxOutputTokens) && maxOutputTokens > 0
+    const logicalRequestId = randomUUID()
 
-    const resolvedTemp = resolveClientTemperature(llmClient, temperature)
-    const tempOpts = resolvedTemp !== undefined ? { temperature: resolvedTemp } : {}
-
-    const model = llmClient._channelInfo?.model || options.model || ''
-    /* 并发闸门内执行 delegateRequest：复用调用方 client，但调度器负责限流 */
     return memoryLlmScheduler.run(
-        async () => {
-            const delegated = await delegateRequest({
-                userMessage: { role: 'user', content: [{ type: 'text', text: prompt }] },
-                initialModel: model,
-                initialChannel: llmClient._channelInfo?.channel || null,
-                initialClient: llmClient,
-                clientBaseOptions: {},
+        signal =>
+            delegateRequest({
+                userMessage,
+                initialModel,
+                initialChannel: llmClient._channelInfo.channel,
+                initialClient: llmClient._channelInfo.bootstrapOnly ? null : llmClient,
+                // 提取和总结共用记忆备选；显式空列表不继承对话的全局备选。
+                fallbackModels: fallback ? [fallback] : [],
                 requestOptions: {
-                    ...(model ? { model } : {}),
-                    maxToken: maxTokens,
-                    ...tempOpts
+                    ...requestOptions,
+                    ...(overrideOutputLimit ? { maxToken: maxOutputTokens, [ENFORCE_MEMORY_OUTPUT_LIMIT]: true } : {}),
+                    stream: false,
+                    toolChoice: 'none',
+                    disableHistoryRead: true,
+                    disableHistorySave: true,
+                    providerTimeoutMs: timeoutMs
                 },
-                event: null,
-                source: caller
-            })
-            logger.debug(`[${caller}] LlmDelegator 调用完成: model=${model}`)
-            return extractMemoryLLMText(delegated.response)
-        },
+                signal,
+                modelPassDeadline: timeoutMs > 0 ? performance.now() + timeoutMs : undefined,
+                source: caller,
+                onProviderAttempt: attempt =>
+                    statsService.recordApiCall({
+                        channelId: attempt.channelId,
+                        channelName: attempt.channelName,
+                        keyIndex: attempt.keyIndex,
+                        model: attempt.requestedModel,
+                        effectiveModel: attempt.effectiveModel,
+                        reportedModel: attempt.reportedModel,
+                        duration: attempt.duration,
+                        success: attempt.success,
+                        error: attempt.error,
+                        source,
+                        userId,
+                        groupId,
+                        stream: attempt.stream,
+                        apiUsage: attempt.usage,
+                        fallbackUsed: attempt.fallbackUsed,
+                        switchChain: formatUsageSwitchChain(attempt.switchChain),
+                        channelSwitched: attempt.channelSwitched,
+                        previousChannelId: attempt.channelSwitched ? attempt.previousChannelId : null,
+                        retryCount: attempt.attempt - 1,
+                        request: {
+                            logicalRequestId,
+                            attempt: attempt.attempt,
+                            model: attempt.model,
+                            effectiveModel: attempt.effectiveModel,
+                            requestId: attempt.requestId,
+                            status: attempt.status,
+                            aborted: attempt.aborted
+                        }
+                    })
+            }),
         { caller, scopeKey, timeoutMs }
     )
+}
+
+export async function callMemoryLLM(llmClient, prompt, options = {}) {
+    const { maxTokens = 1000, temperature = 0.3 } = options
+    const resolvedTemp = resolveClientTemperature(llmClient, temperature)
+    const result = await sendMemoryLlm(
+        llmClient,
+        { role: 'user', content: [{ type: 'text', text: prompt }] },
+        {
+            model: options.model || llmClient?._channelInfo?.model,
+            maxToken: maxTokens,
+            ...(resolvedTemp !== undefined ? { temperature: resolvedTemp } : {})
+        },
+        options
+    )
+    return extractMemoryLLMText(result.response)
 }
 
 /**

@@ -7,7 +7,8 @@
  *
  * 本调度器提供两块能力：
  * 1. 并发闸门：跨入口共享并发额度，超限任务进入 FIFO 队列；单请求可配置超时，
- *    避免一条卡死的请求长期占住额度。所有记忆 LLM 调用统一走 run()。
+ *    到期取消底层请求并向调用方报告超时，底层结束后才释放并发额度。
+ *    所有记忆 LLM 调用统一走 run()。
  * 2. 频率控制：按作用域（`user:<uid>` 或 `group:<gid>:user:<uid>`）记录冷却时间
  *    与新增消息水位，抑制同一用户被反复总结。状态仅存进程内存，重启后归零，
  *    由轮询路径的 minPollInterval 兜底。
@@ -20,9 +21,6 @@
  */
 
 import config from '../../../config/config.js'
-import { chatLogger } from '../../core/utils/logger.js'
-
-const logger = chatLogger
 
 /** 数值取整数并夹在 [min, max]，非法输入返回 fallback */
 function clampInt(raw, min, max, fallback) {
@@ -63,56 +61,61 @@ class MemoryLlmScheduler {
 
     /**
      * 在闸门内执行记忆 LLM 任务。
-     * @param {() => Promise<any>} task - 实际 LLM 调用
+     * @param {(signal: AbortSignal) => Promise<any>} task - 实际 LLM 调用
      * @param {{scopeKey?: string, caller?: string, timeoutMs?: number}} [options]
      * @returns {Promise<any>} task 的结果
      */
     async run(task, options = {}) {
         const { caller = 'MemoryLLM', timeoutMs = null } = options
-        const maxConcurrent = this.getConcurrency()
-
-        if (this.active >= maxConcurrent) {
-            await new Promise(resolve => this.queue.push(resolve))
-        }
-        this.active++
+        await new Promise(resolve => {
+            this.queue.push(resolve)
+            this._admitWaiting()
+        })
 
         const timeout = timeoutMs || this.getTimeoutMs()
-        const startedAt = Date.now()
-        try {
-            return await this._runWithTimeout(task, timeout, caller)
-        } finally {
-            this.active--
-            // 释放一个等待中的任务；队列为空时才真正让出额度
-            if (this.queue.length > 0) this.queue.shift()()
+        return this._runWithTimeout(task, timeout, caller)
+    }
+
+    _admitWaiting() {
+        const limit = this.getConcurrency()
+        while (this.active < limit && this.queue.length > 0) {
+            this.active++
+            this.queue.shift()()
         }
     }
 
     /**
-     * 带超时执行任务。超时抛错但不中断底层任务，由调用方决定是否丢弃结果；
-     * 底层任务的 rejection 会被吞掉，避免 unhandled rejection。
-     * @param {() => Promise<any>} task
+     * 达到期限后通知底层取消，再释放调用方；已发送的请求仍可能在上游完成。
+     * @param {(signal: AbortSignal) => Promise<any>} task
      * @param {number} timeoutMs
      * @param {string} caller
      * @returns {Promise<any>}
      */
     async _runWithTimeout(task, timeoutMs, caller) {
-        const wrapped = Promise.resolve().then(task)
+        const controller = new AbortController()
+        const wrapped = Promise.resolve()
+            .then(() => task(controller.signal))
+            .finally(() => {
+                this.active--
+                this._admitWaiting()
+            })
         if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return wrapped
 
-        let timer = null
-        const race = Promise.race([
-            wrapped,
-            new Promise((_, reject) => {
-                timer = setTimeout(() => reject(new Error(`记忆 LLM 调用超时(${timeoutMs}ms): ${caller}`)), timeoutMs)
-            })
-        ])
+        let timer
         try {
-            return await race
-        } catch (error) {
-            wrapped.catch(() => {})
-            if (timer) clearTimeout(timer)
-            logger.debug(`[MemoryLlmScheduler] ${caller} 调用超时:`, error.message)
-            throw error
+            return await Promise.race([
+                wrapped,
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => {
+                        const error = new Error(`记忆 LLM 调用超时(${timeoutMs}ms): ${caller}`)
+                        error.name = 'TimeoutError'
+                        controller.abort(error)
+                        reject(error)
+                    }, timeoutMs)
+                })
+            ])
+        } finally {
+            clearTimeout(timer)
         }
     }
 

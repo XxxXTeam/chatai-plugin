@@ -24,7 +24,7 @@ const DETAIL_SCAN_BATCH = 50 // 按 id 扫描详情时分批大小，避免一�
  * @property {string} channelId - 渠道ID
  * @property {string} channelName - 渠道名称
  * @property {string} model - 使用的模型
- * @property {number} keyIndex - 使用的Key索引 (-1表示单key)
+ * @property {number|null} keyIndex - 使用的Key索引（-1 表示单 Key，记忆审计 null 表示无法确认）
  * @property {string} keyName - Key名称
  * @property {string} strategy - 轮询策略
  * @property {number} inputTokens - 输入token数
@@ -414,7 +414,7 @@ class UsageStats {
             model: record.model || 'unknown',
             requestedModel: record.requestedModel || record.model || 'unknown',
             reportedModel: record.reportedModel || null,
-            keyIndex: record.keyIndex ?? -1,
+            keyIndex: record.request?.logicalRequestId && record.keyIndex === null ? null : (record.keyIndex ?? -1),
             keyName: record.keyName || '',
             strategy: record.strategy || '',
             inputTokens: record.inputTokens || 0,
@@ -446,7 +446,10 @@ class UsageStats {
         }
 
         // 记录日志
-        const keyInfo = fullRecord.keyIndex >= 0 ? ` Key#${fullRecord.keyIndex + 1}(${fullRecord.keyName})` : ''
+        const keyInfo =
+            fullRecord.keyIndex !== null && fullRecord.keyIndex >= 0
+                ? ` Key#${fullRecord.keyIndex + 1}(${fullRecord.keyName})`
+                : ''
         const tokenInfo =
             fullRecord.totalTokens > 0 ? ` tokens:${fullRecord.inputTokens}/${fullRecord.outputTokens}` : ''
         const statusIcon = fullRecord.success ? '✓' : '✗'

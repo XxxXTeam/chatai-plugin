@@ -1956,9 +1956,11 @@ export class AbstractClient {
         const debug = this.context.chaite?.getGlobalConfig?.()?.getDebug()
         options = SendMessageOption.create(options)
         const hasTransientContext =
-            Array.isArray(options.transientContextMessages) && options.transientContextMessages.length > 0
+            !options.providerAttempt &&
+            Array.isArray(options.transientContextMessages) &&
+            options.transientContextMessages.length > 0
         // 仅 BYM 展开本轮转发时提供 historyUserContent（未经展开的落盘正文）。
-        const sensitive = Array.isArray(options.historyUserContent)
+        const sensitive = Array.isArray(options.historyUserContent) || Boolean(options.providerAttempt)
         // 新消息开始新的请求；锚点只活在这次递归调用栈，不随 options 复用。
         if (message !== undefined) {
             requestAnchor = undefined
@@ -1970,7 +1972,9 @@ export class AbstractClient {
 
         const logicFn = async () => {
             this.context.setOptions(options)
+            options.signal?.throwIfAborted()
             await this.options.ready()
+            options.signal?.throwIfAborted()
 
             const apiKey = await getKey(this.apiKey, this.multipleKeyStrategy)
             let histories
@@ -2038,11 +2042,23 @@ export class AbstractClient {
             this.context.setHistoryMessages(requestHistories)
 
             // 临时内容路径保护原始提问/已选历史与锚点，避免 adapter 原地预处理污染。
+            options.signal?.throwIfAborted()
             const modelResponse = await this._sendMessage(
                 hasTransientContext || sensitive ? structuredClone(requestHistories) : requestHistories,
                 apiKey,
                 options
             )
+            options.signal?.throwIfAborted()
+
+            // An audited memory attempt is a single request, not a persisted chat/tool turn.
+            if (options.providerAttempt) {
+                return {
+                    id: modelResponse.id,
+                    model: modelResponse.model || options.model,
+                    contents: modelResponse.content,
+                    usage: modelResponse.usage
+                }
+            }
 
             // 普通流式工具路径会重试空响应。空尝试若先入库，会重复保存用户提问。
             if (
@@ -2219,10 +2235,14 @@ export class AbstractClient {
             if (!asyncLocalStorage.getStore()) return await asyncLocalStorage.run(this.context, logicFn)
             return await logicFn()
         } finally {
-            if (sensitive && message !== undefined) {
+            if ((sensitive || options.providerAttempt) && message !== undefined) {
                 this.resetToolCallTracking(options)
-                if (this.context.getOptions?.() === options) this.context.setHistoryMessages([])
+                if (this.context.getOptions?.() === options) {
+                    this.context.setHistoryMessages([])
+                    if (options.providerAttempt) this.context.setOptions(undefined)
+                }
             }
+
         }
     }
 

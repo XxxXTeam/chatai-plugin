@@ -302,9 +302,11 @@ export class bym extends plugin {
             logger.debug(`[BYM] 关键词触发: "${matchedKeyword}"`)
         }
 
-        // 外层 catch 的失败统计需要这两个变量，故提升到 try 块之外声明
+        // BYM 负责本轮唯一用量记录；失败分支也复用同一份路由信息。
         let bymStartTimeTotal = null
         let bymModel = ''
+        let routeStats
+        let apiStatsSettled = false
 
         try {
             markMessageProcessed(e)
@@ -630,6 +632,10 @@ ${contextText}
                 mode: 'bym', // 标记为伪人模式
                 // 伪人模式在下方自行记录统计（含触发信息），避免同一次调用被记成 chat + bym 两条
                 skipStats: true,
+                onRouteTrace: trace => {
+                    // 上游未返回 usage 时，正常及后处理异常路径都需要本轮估算输入。
+                    routeStats = { ...trace, messages: [{ role: 'user', content: messageText }] }
+                },
                 model: bymModel,
                 prefixPersona: systemPrompt, // 使用伪人系统提示（仅固定人设）
                 dynamicContext, // 每轮变化的上下文，由 ChatService 置于提示词末尾
@@ -639,34 +645,28 @@ ${contextText}
                 maxTokens: bymMaxTokens
             })
 
-            const response = {
-                contents: chatResult.response || [],
-                usage: chatResult.usage,
-                model: chatResult.model
-            }
-
-            const replyText = response.contents
+            const replyText = (chatResult.response || [])
                 .filter(c => c.type === 'text')
                 .map(c => c.text)
                 .join('\n')
-            // 记录统计（使用 statsService.recordApiCall 确保正确记录）
+            // 模型已结算；后续 QQ 投递异常不能再记一条 API 失败（也不重试写入）。
+            apiStatsSettled = true
             try {
                 await statsService.recordApiCall({
-                    channelId: chatResult.usedChannel?.id || 'bym',
-                    channelName: chatResult.usedChannel?.name || '伪人模式',
-                    model: bymModel,
-                    reportedModel: response.model || null,
+                    ...routeStats,
+                    channelId: (routeStats ? routeStats.channelId : chatResult.usedChannel?.id) || 'bym',
+                    channelName: (routeStats ? routeStats.channelName : chatResult.usedChannel?.name) || '伪人模式',
+                    model: routeStats?.model || bymModel,
+                    reportedModel: (routeStats ? routeStats.reportedModel : chatResult.model) || null,
                     duration: Date.now() - bymStartTime,
-                    success: !!replyText,
+                    success: routeStats?.success ?? false,
                     source: 'bym',
-                    stream: chatResult.stream,
+                    stream: routeStats?.stream ?? chatResult.stream ?? false,
                     userId: String(e.user_id),
                     groupId: e.group_id ? String(e.group_id) : null,
-                    messages: [{ role: 'user', content: messageText }],
                     responseText: replyText,
-                    apiUsage: response.usage || null,
                     request: {
-                        model: bymModel,
+                        model: routeStats?.effectiveModel || bymModel,
                         temperature: bymTemperature,
                         maxToken: bymMaxTokens,
                         systemPrompt: systemPrompt?.substring(0, 200) + '...'
@@ -787,16 +787,18 @@ ${contextText}
 
             return true
         } catch (error) {
-            // 伪人模式需要"假装真人"，失败时不向用户发送任何提示，仅记录日志与失败统计
+            // 伪人失败时不向用户发送提示。已尝试写统计则只记日志，否则沿用模型结算。
             logger.error('[BYM] Error:', error)
+            if (apiStatsSettled) return false
             try {
                 await statsService.recordApiCall({
-                    channelId: 'bym',
-                    channelName: 'bym',
-                    model: bymModel || '',
+                    ...routeStats,
+                    channelId: routeStats?.channelId || 'bym',
+                    channelName: routeStats?.channelName || 'bym',
+                    model: routeStats?.model || bymModel || '',
                     duration: bymStartTimeTotal ? Date.now() - bymStartTimeTotal : 0,
-                    success: false,
-                    error: error.message || String(error),
+                    success: routeStats?.success ?? false,
+                    error: routeStats ? routeStats.error : error.message || String(error),
                     source: 'bym',
                     userId: e?.user_id ? String(e.user_id) : null,
                     groupId: e?.group_id ? String(e.group_id) : null

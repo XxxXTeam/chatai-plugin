@@ -5,7 +5,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { deserialize, serialize } from 'node:v8'
 import express from 'express'
-import { FORBIDDEN_CONFIG_KEYS, isSafeConfigPath } from '../config/config.js'
+import { FORBIDDEN_CONFIG_KEYS, isSafeConfigPath, isValidMemoryMaxOutputTokens } from '../config/config.js'
 import { createApiEtagCacheMiddleware } from '../src/services/middleware/apiEtagCache.js'
 
 const routeSource = readFileSync(new URL('../src/services/routes/configRoutes.js', import.meta.url), 'utf8')
@@ -70,6 +70,7 @@ async function fixture(t) {
         cloneConfigValue,
         FORBIDDEN_CONFIG_KEYS,
         isSafeConfigPath,
+        isValidMemoryMaxOutputTokens,
         ChaiteResponse: { ok: data => ({ code: 0, data }), fail: (data, message) => ({ code: -1, data, message }) },
         chatLogger: { debug() {}, info() {} },
         groupSummaryPushService: { reload() {} }

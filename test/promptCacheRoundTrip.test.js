@@ -4,6 +4,8 @@ import vm from 'node:vm'
 import crypto from 'node:crypto'
 import test from 'node:test'
 import { buildGroupAttention } from '../src/services/llm/GroupAttention.js'
+import { formatUsageSwitchChain } from '../src/services/stats/UsageSwitchChain.js'
+import { createBymFixture, event } from './support/bymPromptCacheFixture.js'
 import {
     getChannelConfigSignature,
     isRealDelegateSuccessSource
@@ -12,6 +14,46 @@ import {
 const root = new URL('../', import.meta.url)
 const quiet = { debug() {}, info() {}, warn() {}, error() {}, mark() {} }
 const noop = () => {}
+
+test('the existing OpenAI streaming path still delivers and estimates when it supplies no settled usage', async () => {
+    const f = createBymFixture({
+        settings: {
+            'bym.enable': true,
+            'bym.inheritPersonality': false,
+            'bym.probability': 1,
+            'render.mathFormula': false
+        },
+        channel: { apiInterface: 'chat', advanced: { streaming: { enabled: true } } },
+        sdkFetch: true,
+        sdkStream: true
+    })
+    f.state.providerFetch = (wire, _attempt, pathname) => {
+        assert.equal(pathname, '/v1/chat/completions')
+        assert.equal(wire.stream, true)
+        const frames = [
+            { choices: [{ delta: { content: 'offline ' } }] },
+            { choices: [{ delta: { content: 'reply' }, finish_reason: 'stop' }] }
+        ]
+        return new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join('') + 'data: [DONE]\n\n', {
+            headers: { 'content-type': 'text/event-stream' }
+        })
+    }
+    const replies = []
+    const group = { ...event('fixture-user'), isGroup: true, msg: 'hello', message_id: 'current' }
+    assert.equal(await f.runBym(group, text => replies.push(text)), true, String(f.state.bymError))
+    const chat = await f.send({ skipStats: false })
+    assert.deepEqual(replies, ['offline reply'])
+    assert.equal(chat.response[0].text, 'offline reply')
+    assert.equal(f.wires.length, 2)
+    assert.deepEqual(
+        f.usageRecords.map(r => [r.source, r.stream, r.success, r.isEstimated, r.inputTokens, r.outputTokens]),
+        [
+            ['bym', true, true, true, 7, 3],
+            ['chat', true, true, true, 7, 3]
+        ]
+    )
+})
+
 function load(file, names, bindings) {
     const source = fs
         .readFileSync(new URL(file, root), 'utf8')
@@ -164,6 +206,7 @@ export function createCacheRoundTripFixture({
         LlmService,
         channelManager,
         delegateRequest,
+        formatUsageSwitchChain,
         PromptCacheService,
         buildGroupEnvironmentPrompt: () => '',
         buildGroupAttention,

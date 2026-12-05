@@ -1545,15 +1545,32 @@ export class ChannelManager {
     }
 
     /**
+     * Read a usable credential without advancing rotation or recording a selection.
+     * Only for memory route availability/bootstrap; actual sends use getChannelKey.
+     */
+    peekUsableChannelKey(channel) {
+        if (channel?.enabled === false || channel?.status === ChannelStatus.DISABLED) return undefined
+        const active = channel?.apiKeys?.filter(
+            k => typeof k === 'string' || (k && k.enabled !== false && (k.errorCount || 0) < 10)
+        )
+        if (!active?.length) return channel?.apiKey
+        const usable = active.find(k => (typeof k === 'string' ? k : k.key))
+        return typeof usable === 'string' ? usable : usable?.key
+    }
+
+    /**
      * @param {string} model
      * @param {Object} options - 选项
      * @param {boolean} options.ignoreErrorCooldown - 忽略错误冷却时间，默认false
+     * @param {boolean} options.requireUsableKey - 记忆路由只考虑可实际选 Key 的渠道
      * @returns {Object|null}
      */
     getBestChannel(model, options = {}) {
-        const { ignoreErrorCooldown = false } = options
+        const { ignoreErrorCooldown = false, requireUsableKey = false } = options
         const strategy = config.get('loadBalancing.strategy') || 'priority'
-        const allChannels = Array.from(this.channels.values())
+        const allChannels = Array.from(this.channels.values()).filter(
+            channel => !requireUsableKey || this.peekUsableChannelKey(channel)
+        )
         const modelChannels = allChannels.filter(ch => {
             const hasModel = ch.models?.includes(model) || ch.models?.includes('*')
             const isEnabled = ch.enabled !== false

@@ -2,7 +2,12 @@
  * 配置路由模块
  */
 import express from 'express'
-import config, { cloneConfigValue, FORBIDDEN_CONFIG_KEYS, isSafeConfigPath } from '../../../config/config.js'
+import config, {
+    cloneConfigValue,
+    FORBIDDEN_CONFIG_KEYS,
+    isSafeConfigPath,
+    isValidMemoryMaxOutputTokens
+} from '../../../config/config.js'
 import { ChaiteResponse } from './shared.js'
 import { chatLogger } from '../../core/utils/logger.js'
 import { groupSummaryPushService } from '../group/GroupSummaryPushService.js'
@@ -84,6 +89,26 @@ function deepMerge(target, source) {
     return target
 }
 
+/** 只校验本次提交，避免手改 YAML 的旧值阻断无关设置。 */
+function validateMemoryLimitUpdate(keys, value) {
+    if (keys[0] !== 'memory') return
+    const field = 'maxOutputTokens'
+    let valid = true
+    if (keys.length === 1) {
+        // 替换整个 memory 段也会删除已有上限及其他记忆设置。
+        valid =
+            !!value &&
+            typeof value === 'object' &&
+            !Array.isArray(value) &&
+            (!Object.hasOwn(value, field) || isValidMemoryMaxOutputTokens(value[field]))
+    } else if (keys[1] === field) {
+        valid = keys.length === 2 && isValidMemoryMaxOutputTokens(value)
+    }
+    if (!valid) {
+        throw Object.assign(new Error('memory.maxOutputTokens 必须是非负安全整数（0 使用默认限额）'), { status: 400 })
+    }
+}
+
 /** 在独立快照上准备更新，避免后续校验失败时污染运行中配置。 */
 function prepareConfigUpdates(updates) {
     const prepared = cloneConfigValue(config.config)
@@ -92,6 +117,7 @@ function prepareConfigUpdates(updates) {
         if (!isSafeConfigPath(keys)) {
             throw Object.assign(new Error(`非法的配置项: ${key}`), { status: 400 })
         }
+        validateMemoryLimitUpdate(keys, value)
         let target = prepared
         for (const segment of keys.slice(0, -1)) {
             if (!Object.hasOwn(target, segment) || !target[segment]) target[segment] = {}
