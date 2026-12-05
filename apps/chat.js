@@ -831,7 +831,11 @@ export class Chat extends plugin {
             if (debugMode) {
                 debugLogs.push({
                     title: '❌ 错误信息',
-                    content: `${error.message || error}\n${error.stack || ''}`
+                    // Provider errors may echo the request, including tool results.
+                    content:
+                        e.isGroup || e.group_id
+                            ? '请求失败，详细信息请查看服务日志。'
+                            : `${error.message || error}\n${error.stack || ''}`
                 })
                 this.sendDebugInfo({}, debugLogs)
             }
@@ -1103,7 +1107,18 @@ export class Chat extends plugin {
                 content: truncate({ model: di.request?.model, messagesCount: di.request?.messagesCount })
             })
         push('🛠️ 可用工具', di.availableTools)
-        push('🔧 工具调用', di.toolCalls)
+        const isGroup = this.e.isGroup || this.e.group_id
+        // The provider controls tool call names, so do not forward any tool log strings to a group.
+        const toolCalls = isGroup
+            ? Array.isArray(di.toolCalls)
+                ? di.toolCalls.map((call, index) => ({
+                      index: index + 1,
+                      duration: Number.isFinite(call?.duration) ? call.duration : undefined,
+                      success: call?.success === true
+                  }))
+                : undefined
+            : di.toolCalls
+        push('🔧 工具调用', toolCalls)
         push('📥 响应信息', di.response)
         // timing.duration 在 ChatService 正常路径恒缺失，用缺省文案代替 undefinedms
         if (di.timing?.duration !== undefined) {

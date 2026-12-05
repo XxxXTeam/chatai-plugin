@@ -15,7 +15,7 @@
  *    集合共同防循环，Key 切换独立预算 maxKeySwitches = max(2, maxRetries*2)；
  * 4. 错误分类与可重试白名单与 BackoffPolicy 同口径（403 不归 auth、client/unknown
  *    不触发切换）；同一请求内同一渠道只累加一次渠道级 errorCount；
- * 5. 空文本响应重试耗尽后按成功收场（保留原 ChatService 语义）；
+ * 5. 兼容旧路径的空文本收场；普通 OpenAI 流式对话没有可用内容或工具日志时按空响应处理；
  * 6. lockChannel（渠道健康检查/连通性测试专用）：锁定初始渠道，跳过渠道模型过滤
  *    检查、禁止渠道切换、忽略备选模型，仅在该渠道内按重试预算重试，避免测到别的渠道。
  */
@@ -28,6 +28,7 @@ import { PromptCacheService } from './PromptCacheService.js'
 import config from '../../../config/config.js'
 import { channelDisplayHealthStore } from '../health/channelDisplayHealth.js'
 import { getChannelConfigSignature, isRealDelegateSuccessSource } from '../health/ChannelDisplayHealthStore.js'
+import { normalizeToolChoice } from '../../core/adapters/tooling.js'
 
 const logger = chatLogger
 
@@ -177,10 +178,21 @@ export function resolveActualModel(channel, model) {
  * 判断响应是否含可用内容（内容块或工具调用日志）。
  *
  * @param {Object|null} response - 客户端响应
+ * @param {boolean} [requireReply=false] - 普通流式对话需要有效文本、媒体或工具日志
  * @returns {boolean} 是否可用
  */
-function isUsableResponse(response) {
-    return Boolean(response?.contents?.length > 0 || response?.toolCallLogs?.length > 0)
+function isUsableResponse(response, requireReply = false) {
+    if (response?.toolCallLogs?.length > 0) return true
+    if (!requireReply) return Boolean(response?.contents?.length)
+    return Boolean(
+        hasTextContent(response) ||
+        response?.contents?.some(
+            part =>
+                (part?.type === 'image' && part.image) ||
+                (part?.type === 'audio' && part.data) ||
+                (part?.type === 'video' && (part.url || part.data))
+        )
+    )
 }
 
 /** Only project normalized counters from the existing OpenAI usage event. */
@@ -211,7 +223,7 @@ function readChatStreamUsage(usage) {
  * @returns {boolean} 是否含非空文本
  */
 function hasTextContent(response) {
-    return Boolean(response?.contents?.some(c => c.type === 'text' && c.text?.trim()))
+    return Boolean(response?.contents?.some(c => c?.type === 'text' && c.text?.trim()))
 }
 
 /**
@@ -237,7 +249,7 @@ function hasTextContent(response) {
  *   自定义客户端构造器（默认 buildClientForChannel；测试/特殊场景可注入 mock 客户端）
  * @param {Object} [params.event] - Yunzai 事件对象（notifyOnFallback / reply 使用）
  * @param {string} [params.source='delegate'] - 统计/日志来源标签
- * @param {boolean} [params.isBym=false] - BYM 直接流式请求只聚合正文；无正文按空响应处理
+ * @param {boolean} [params.isBym=false] - BYM 直接流式请求只聚合正文；无正文按空响应处理；可能共用 chat 统计标签
  * @param {boolean} [params.testMode=false] - 测试模式：跳过退避等待
  * @param {boolean} [params.lockChannel=false] - 锁定初始渠道（渠道健康检查/连通性测试专用）：
  *   跳过渠道模型过滤检查、禁止切换渠道与切换模型、仅锁定渠道内切 Key 与原地重试
@@ -557,6 +569,7 @@ export async function delegateRequest(params) {
         while (retryCount <= retryBudget) {
             if (testObserver?.shouldCancelBeforeSend?.()) return null
             retryStats.totalAttempts++
+            let turnEffectsStarted = false
             try {
                 if (!lockChannel && channelRegistered && !channelSupportsModel(currentChannel, model)) {
                     throw modelMismatchError(currentChannel.name)
@@ -609,9 +622,23 @@ export async function delegateRequest(params) {
                 )
                 if (testObserver?.shouldCancelBeforeSend?.()) return null
                 testObserver?.onSend?.(builtKeyInfo)
+                const isRegularOpenAIStream =
+                    source === 'chat' &&
+                    !isBym &&
+                    !lockChannel &&
+                    currentClient.name === 'openai' &&
+                    finalOptions.stream === true &&
+                    !currentClient.shouldUseOpenAIResponses?.(finalOptions)
+                // streamMessage 只暴露工具事件；sendMessage 才负责执行与续传，并保留 stream:true。
+                const useToolLoop =
+                    isRegularOpenAIStream &&
+                    currentClient.tools?.length > 0 &&
+                    normalizeToolChoice(
+                        finalOptions.tool_choice ?? finalOptions.toolChoice ?? currentClient.options?.toolChoice
+                    )?.type !== 'none'
                 const useStream = Boolean(finalOptions?.stream) && typeof currentClient.streamMessage === 'function'
                 let result
-                if (useStream) {
+                if (useStream && !useToolLoop) {
                     const currentMessages = Array.isArray(userMessage) ? userMessage : [userMessage]
                     const { transientContextMessages, prebuiltHistory, disableHistoryRead } = finalOptions
                     // For ordinary chat, an explicit context array (even a channel override of []) opts in.
@@ -645,10 +672,11 @@ export async function delegateRequest(params) {
                     let streamText = ''
                     let streamUsage = {}
                     for await (const chunk of stream) {
+                        if (isBym && (chunk?.type === 'reasoning' || chunk?.type === 'reasoning_delta')) continue
+                        if (isRegularOpenAIStream && chunk?.type === 'reasoning') continue
                         if (typeof chunk === 'string') {
                             streamText += chunk
                         } else if (chunk && typeof chunk === 'object') {
-                            if (isBym && (chunk.type === 'reasoning' || chunk.type === 'reasoning_delta')) continue
                             if (captureUsage && chunk.type === 'usage') {
                                 streamUsage = readChatStreamUsage(chunk.usage) || streamUsage
                                 continue
@@ -663,6 +691,12 @@ export async function delegateRequest(params) {
                         usage: streamUsage
                     }
                 } else {
+                    if (useToolLoop) {
+                        finalOptions.streamChatToolLoop = true
+                        finalOptions._beforeStreamChatEffects = () => {
+                            turnEffectsStarted = true
+                        }
+                    }
                     result = await currentClient.sendMessage(userMessage, finalOptions)
                 }
                 testObserver?.onResponse?.(result?.model, result?.usage)
@@ -671,9 +705,13 @@ export async function delegateRequest(params) {
                 }
 
                 const hasToolCalls = result?.toolCallLogs?.length > 0
-                const hasAnyContent = isUsableResponse(result)
-                if (result && hasAnyContent) {
-                    if (!hasToolCalls && !hasTextContent(result) && emptyRetryCount < emptyRetries) {
+                if (isUsableResponse(result, isRegularOpenAIStream)) {
+                    if (
+                        !isRegularOpenAIStream &&
+                        !hasToolCalls &&
+                        !hasTextContent(result) &&
+                        emptyRetryCount < emptyRetries
+                    ) {
                         // 空文本：独立预算内原地退避重试
                         bumpStreak(currentChannel)
                         emptyRetryCount++
@@ -806,6 +844,8 @@ export async function delegateRequest(params) {
                         }
                     }
                 }
+
+                if (turnEffectsStarted) throw error
 
                 // 模型不匹配：不重试，仅换渠道；无可换则放弃该模型
                 // lockChannel 场景本分支不会出现（循环内已跳过模型过滤），兜底直接放弃

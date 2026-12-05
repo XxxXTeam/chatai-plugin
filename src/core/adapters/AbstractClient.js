@@ -2039,6 +2039,31 @@ export class AbstractClient {
                 options
             )
 
+            // 普通流式工具路径会重试空响应。空尝试若先入库，会重复保存用户提问。
+            if (
+                options.streamChatToolLoop &&
+                !options._toolCallLogs?.length &&
+                !modelResponse.toolCalls?.length &&
+                !modelResponse.content?.some(
+                    part =>
+                        (part?.type === 'text' && part.text?.trim()) ||
+                        (part?.type === 'image' && part.image) ||
+                        (part?.type === 'audio' && part.data) ||
+                        (part?.type === 'video' && (part.url || part.data))
+                )
+            ) {
+                return {
+                    id: modelResponse.id,
+                    model: modelResponse.model || options.model,
+                    contents: [],
+                    usage: modelResponse.usage,
+                    toolCallLogs: options._toolCallLogs || []
+                }
+            }
+
+            // A usable streamed turn must not be retried once any history or tool effect can occur.
+            options._beforeStreamChatEffects?.()
+
             // 保存用户请求
             if (thisRequestMsg && this.shouldPersistHistory(thisRequestMsg)) {
                 await this.historyManager.saveHistory(thisRequestMsg, options.conversationId)

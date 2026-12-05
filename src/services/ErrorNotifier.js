@@ -94,9 +94,10 @@ class ErrorNotifier {
      * 构建通知消息
      * @param {Error|string} error - 错误对象
      * @param {object} context - 上下文信息
+     * @param {boolean} [allowDetail=true] - 仅私聊目标可接收原始详情
      * @returns {string}
      */
-    _buildMessage(error, context = {}) {
+    _buildMessage(error, context = {}, allowDetail = true) {
         const cfg = this.getConfig()
         const msg = error?.message || String(error)
         const errorType = classifyError(msg)
@@ -110,7 +111,7 @@ class ErrorNotifier {
         if (context.groupId) lines.push(`群聊: ${context.groupId}`)
         if (context.model) lines.push(`模型: ${context.model}`)
 
-        if (cfg.includeDetail !== false) {
+        if (allowDetail && cfg.includeDetail !== false) {
             const detail = msg.length > 200 ? msg.slice(0, 200) + '...' : msg
             lines.push(`详情: ${detail}`)
         }
@@ -150,7 +151,7 @@ class ErrorNotifier {
         for (const target of targets) {
             try {
                 if (target.type === 'group' && target.id) {
-                    await api.sendGroup(target.id, message)
+                    await api.sendGroup(target.id, this._buildMessage(error, context, false))
                     sent = true
                     logger.debug(`[ErrorNotifier] 已通知群 ${target.id}`)
                 } else if (target.type === 'user' && target.id) {

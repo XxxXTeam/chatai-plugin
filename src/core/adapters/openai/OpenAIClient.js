@@ -17,7 +17,7 @@ import { projectLogError } from '../../../services/stats/LogMetadata.js'
 import { requestTemplateService } from '../../../services/proxy/RequestTemplateService.js'
 import { traceBymResponsesPayload } from '../../../services/llm/BymPromptCacheTrace.js'
 import { statsService } from '../../../services/stats/StatsService.js'
-import { attachToolMetadata, mergeToolDefinitions, resolveToolChoice } from '../tooling.js'
+import { attachToolMetadata, mergeToolDefinitions, normalizeToolChoice, resolveToolChoice } from '../tooling.js'
 
 /**
  * 未指定模型且全局默认模型也为空时的兜底模型
@@ -1641,8 +1641,6 @@ export class OpenAIClient extends AbstractClient {
         if (isGeminiModel && tools.length > 0) {
             tools = tools.map(tool => sanitizeToolWithMetadata(tool))
         }
-        options._exposedTools = tools
-
         // 根据 options.stream 决定是否使用流式
         const useStream = options.stream === true
 
@@ -1703,6 +1701,13 @@ export class OpenAIClient extends AbstractClient {
         }
 
         applyVendorThinkingPayload(requestPayload, enableReasoning, this.baseUrl, thinkingVendorControl)
+
+        // Templates override the wire choice after routing has selected the SSE tool loop.
+        const suppressToolCalls =
+            options.streamChatToolLoop &&
+            !useResponsesApi &&
+            (choiceResolution.disabled || normalizeToolChoice(requestPayload.tool_choice)?.type === 'none')
+        options._exposedTools = suppressToolCalls ? [] : tools
 
         if (useResponsesApi) {
             requestPayload.stream = this.shouldUseExperimentalOpenAIWs(options) ? false : useStream
@@ -1982,6 +1987,10 @@ export class OpenAIClient extends AbstractClient {
 
         // 过滤空文本
         contents = contents.filter(c => c.type !== 'text' || (c.text && c.text.trim()))
+        if (suppressToolCalls && toolCalls.length > 0) {
+            logger.debug(`[OpenAI适配器] 已禁用工具，忽略 ${toolCalls.length} 个返回的工具调用`)
+            toolCalls = []
+        }
 
         const result = {
             id,

@@ -27,7 +27,8 @@ export function createBymFixture({
     tools = [],
     providerFetch,
     alternativeChannels = [],
-    directStream = false
+    directStream = false,
+    probeSimplifiedStream = false
 } = {}) {
     const safety = { blockedImports: 0, memoryAccessUpdates: 0 }
     function load(file, names, bindings = {}, transform = value => value) {
@@ -108,6 +109,7 @@ export function createBymFixture({
         'attachToolMetadata',
         'getToolDefinitionName',
         'getToolIdentity',
+        'normalizeToolChoice',
         'normalizeAnyToolCallId',
         'mergeToolDefinitions',
         'resolveToolChoice',
@@ -350,6 +352,13 @@ export function createBymFixture({
             ? realClient.streamMessage.bind(realClient)
             : undefined
     if (directStream) wiredClient.applyTextOnlyFilter = realClient.applyTextOnlyFilter.bind(realClient)
+    if (probeSimplifiedStream) {
+        wiredClient.name = 'openai'
+        wiredClient.streamMessage = async function* () {
+            yield { type: 'text', text: 'BYM simplified stream' }
+            yield { type: 'usage', usage: { prompt_tokens: 10, completion_tokens: 2 } }
+        }
+    }
     const channelManager = {
         channels: new Map([channel, ...alternativeChannels].map(candidate => [candidate.id, candidate])),
         init: async () => {},
@@ -382,6 +391,7 @@ export function createBymFixture({
     }
     const { delegateRequest } = load('src/services/llm/LlmDelegator.js', ['delegateRequest'], {
         chatLogger: quiet,
+        normalizeToolChoice: tooling.normalizeToolChoice,
         config,
         OpenAIClient,
         channelManager,
