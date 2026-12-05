@@ -38,6 +38,8 @@ import { PromptCacheService } from './PromptCacheService.js'
 import { delegateRequest } from './LlmDelegator.js'
 import { sendSegmentedMessage } from '../../utils/messageSegment.js'
 
+class EmptyBymDirectStreamError extends Error {}
+
 let scopeManager = null
 const ensureScopeManager = async () => {
     if (!scopeManager) {
@@ -105,6 +107,7 @@ export class ChatService {
         try {
             return await this._sendMessageImpl(options, scope)
         } catch (error) {
+            if (error instanceof EmptyBymDirectStreamError) throw error
             const autoCleanConfig = config.get('features.autoCleanOnError')
             const autoCleanEnabled = autoCleanConfig?.enabled === true
 
@@ -1222,8 +1225,12 @@ export class ChatService {
                     onClientBuilt: attachIntermediateCallback,
                     recordChatStreamUsage: source === 'chat' || isBym,
                     event,
-                    source
+                    source,
+                    isBym
                 })
+                if (!delegateResult.response && delegateResult.terminalEmptyBymDirectStream) {
+                    throw new EmptyBymDirectStreamError(delegateResult.lastError.message)
+                }
                 const {
                     response: delegateResponse = null,
                     usage: delegateUsage = null,
