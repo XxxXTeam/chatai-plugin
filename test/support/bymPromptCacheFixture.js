@@ -24,7 +24,8 @@ export function createBymFixture({
     history = [],
     channel: channelOverrides = {},
     managed = true,
-    tools = []
+    tools = [],
+    providerFetch
 } = {}) {
     const safety = { blockedImports: 0, memoryAccessUpdates: 0 }
     function load(file, names, bindings = {}, transform = value => value) {
@@ -153,14 +154,17 @@ export function createBymFixture({
     }
     class FakeSDK {
         constructor(options) {
-            if (state.sseFrames) {
+            if (state.sseFrames || providerFetch) {
                 return new OpenAI({
                     ...options,
+                    maxRetries: 0,
                     fetch: async (url, init) => {
-                        assert.equal(new URL(url).hostname, 'offline.invalid')
+                        const parsedUrl = new URL(url)
                         const payload = JSON.parse(init.body)
-                        assert.equal(payload.stream, true)
                         wires.push(payload)
+                        if (providerFetch) return providerFetch(parsedUrl, payload)
+                        assert.equal(parsedUrl.hostname, 'offline.invalid')
+                        assert.equal(payload.stream, true)
                         const body = state.sseFrames
                             .map(
                                 frame =>
@@ -266,7 +270,30 @@ export function createBymFixture({
         options: { apiInterface: 'responses', imageConfig: { transferMode: 'url' }, ready: async () => {} },
         context: { setOptions: noop, setHistoryMessages: noop, setClient: noop }
     })
+<<<<<<< HEAD
 
+||||||| parent of 1cc0579b ([verified] fix(bym): 防止流式思考内容泄露到群聊)
+    const wiredClient = {
+        options: realClient.options,
+        tools: [],
+        setOnMessageWithToolCall: noop,
+        async sendMessage(message, options) {
+            finalOptions.push(structuredClone(options))
+            return realClient.sendMessage(message, options)
+        }
+    }
+=======
+    const wiredClient = {
+        options: realClient.options,
+        tools: [],
+        setOnMessageWithToolCall: noop,
+        async sendMessage(message, options) {
+            finalOptions.push(structuredClone(options))
+            return realClient.sendMessage(message, options)
+        }
+    }
+    if (providerFetch) wiredClient.streamMessage = (...args) => realClient.streamMessage(...args)
+>>>>>>> 1cc0579b ([verified] fix(bym): 防止流式思考内容泄露到群聊)
     const { ContextManager, buildGroupEnvironmentPrompt } = load(
         'src/services/llm/ContextManager.js',
         ['ContextManager', 'buildGroupEnvironmentPrompt'],
@@ -342,8 +369,15 @@ export function createBymFixture({
     const channelManager = {
         channels: new Map([[channel.id, channel]]),
         init: async () => {},
+<<<<<<< HEAD
         getBestChannel: () => (managed ? channel : null),
         getAvailableChannels: () => [],
+||||||| parent of 1cc0579b ([verified] fix(bym): 防止流式思考内容泄露到群聊)
+        getBestChannel: () => channel,
+=======
+        getBestChannel: () => channel,
+        getAvailableChannels: (_model, { excludeChannelId } = {}) => (channel.id === excludeChannelId ? [] : [channel]),
+>>>>>>> 1cc0579b ([verified] fix(bym): 防止流式思考内容泄露到群聊)
         getChannelKey: () => ({ key: 'fixture-key', keyIndex: 0 }),
         getActualModel: () => ({ actualModel: 'fixture-model', mapped: false }),
         startRequest: noop,

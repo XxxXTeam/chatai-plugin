@@ -196,6 +196,7 @@ function hasTextContent(response) {
  *   自定义客户端构造器（默认 buildClientForChannel；测试/特殊场景可注入 mock 客户端）
  * @param {Object} [params.event] - Yunzai 事件对象（notifyOnFallback / reply 使用）
  * @param {string} [params.source='delegate'] - 统计/日志来源标签
+ * @param {boolean} [params.isBym=false] - BYM 直接流式请求只聚合正文；无正文按空响应处理
  * @param {boolean} [params.testMode=false] - 测试模式：跳过退避等待
  * @param {boolean} [params.lockChannel=false] - 锁定初始渠道（渠道健康检查/连通性测试专用）：
  *   跳过渠道模型过滤检查、禁止切换渠道与切换模型、仅锁定渠道内切 Key 与原地重试
@@ -219,6 +220,7 @@ export async function delegateRequest(params) {
         clientFactory = null,
         event = null,
         source = 'delegate',
+        isBym = false,
         testMode = false,
         lockChannel = false
     } = params
@@ -274,8 +276,10 @@ export async function delegateRequest(params) {
     let channelSwitched = false
     let totalRetryCount = 0
     let lastError = null
+    let noResponseError = null
     let upstreamReportedModel = null
     let allToolLogs = []
+    const emptyBymDirectStream = Symbol('emptyBymDirectStream')
 
     /**
      * 记录某渠道本次请求已尝试的 Key 索引（防多 Key 循环重复计费）
@@ -400,7 +404,7 @@ export async function delegateRequest(params) {
      * 单模型迭代：主模型/备选模型共用。
      * @param {string} model - 请求模型
      * @param {boolean} isMainModel - 是否主模型
-     * @returns {Promise<boolean>} 是否成功取得有效响应
+     * @returns {Promise<boolean|symbol|null>} 成败、BYM 直接流式无正文或取消
      */
     const runModelPass = async (model, isMainModel) => {
         // 渠道切换仅主模型可用（维持原 ChatService 语义：备选模型只切 Key + 原地重试）
@@ -573,6 +577,7 @@ export async function delegateRequest(params) {
                         if (typeof chunk === 'string') {
                             streamText += chunk
                         } else if (chunk && typeof chunk === 'object') {
+                            if (isBym && (chunk.type === 'reasoning' || chunk.type === 'reasoning_delta')) continue
                             if (captureUsage && chunk.type === 'usage') {
                                 streamUsage = readChatStreamUsage(chunk.usage) || streamUsage
                                 continue
@@ -582,7 +587,7 @@ export async function delegateRequest(params) {
                         }
                     }
                     result = {
-                        contents: [{ type: 'text', text: streamText }],
+                        contents: isBym && !streamText.trim() ? [] : [{ type: 'text', text: streamText }],
                         model: finalOptions.model,
                         usage: streamUsage
                     }
@@ -703,6 +708,7 @@ export async function delegateRequest(params) {
                     emptyRetryCount = 0
                     continue
                 }
+                if (isBym && useStream) return emptyBymDirectStream
                 break
             } catch (error) {
                 if (testObserver?.shouldCancelBeforeSend?.()) return null
@@ -795,6 +801,7 @@ export async function delegateRequest(params) {
         return false
     }
 
+    let modelPassResult
     try {
         switchChain.push({ type: 'init', channel: initialChannel?.name || initialChannel?.id || 'unknown' })
 
@@ -809,12 +816,12 @@ export async function delegateRequest(params) {
                 continue
             }
 
-            const ok = await runModelPass(model, isMainModel)
-            if (ok === null) return null
-            if (ok) break
+            modelPassResult = await runModelPass(model, isMainModel)
+            if (modelPassResult === null) return null
+            if (modelPassResult === true) break
 
             if (!response && !lastError) {
-                lastError = new Error(`模型 ${model} 无有效响应`)
+                lastError = noResponseError = new Error(`模型 ${model} 无有效响应`)
             }
 
             // 主模型渠道耗尽判定：为后续备选模型启用标记
@@ -845,6 +852,10 @@ export async function delegateRequest(params) {
         }
     }
 
+    // 仅最终一轮的 BYM 直接流式空响应可返回给调用方；真实异常始终优先抛出。
+    if (!response && modelPassResult === emptyBymDirectStream && lastError === noResponseError) {
+        return { response, terminalEmptyBymDirectStream: true, lastError }
+    }
     if (!response && lastError) {
         throw lastError
     }
