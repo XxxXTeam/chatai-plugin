@@ -1439,7 +1439,9 @@ export class ChatService {
                 ? null
                 : routeError === 'no-usable-response'
                   ? '模型未返回可用回复'
-                  : routeError || lastError?.message || '未知错误'
+                  : (typeof routeError === 'string' && routeError !== 'unknown' ? routeError : null) ||
+                    lastError?.message ||
+                    '未知错误'
             const routeStats = {
                 channelId: usedChannelForStats?.id ?? null,
                 channelName: usedChannelForStats?.name ?? null,
@@ -1487,7 +1489,6 @@ export class ChatService {
             // 记录统计（使用统一入口）
             try {
                 const requestDuration = Date.now() - requestStartTime
-
                 if (!skipStats)
                     await statsService.recordApiCall({
                         ...routeStats,
@@ -1499,13 +1500,6 @@ export class ChatService {
                         source,
                         userId,
                         groupId: groupId || null,
-                        stream: useStreaming,
-                        retryCount: actualTotalRetryCount,
-                        channelSwitched: actualChannelSwitched,
-                        fallbackUsed: actualFallbackUsed,
-                        previousChannelId: actualChannelSwitched ? channel?.id : null,
-                        switchChain: formattedSwitchChain,
-                        apiUsage: finalUsage,
                         messages, // 仅供 StatsService 估算 token，不写入详情。
                         responseText,
                         // 请求详情
