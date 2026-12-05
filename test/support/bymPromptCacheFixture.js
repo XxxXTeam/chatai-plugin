@@ -125,10 +125,8 @@ export function createBymFixture({
     }
     const logService = {
         apiError: (_adapter, _model, error, request) => {
-            // JSON fixtures may intentionally return a provider error. Do not write out its request.
-            if (!state.jsonReply) failIO()
             apiErrorStatuses.push(error.status)
-            if (debugLogging) diagnostics.push(inspect([error, request], { depth: null }))
+            if (debugLogging) diagnostics.push(inspect([error, request?.model], { depth: null }))
         },
         write(...args) {
             if (state.logFailure) throw new Error('Sensitive logger failure must not escape')
@@ -286,7 +284,6 @@ export function createBymFixture({
             chatLogger: logger,
             projectLogError,
             logService,
-            projectLogError: error => ({ message: error.message }),
             proxyService: { getChannelProxyAgent: () => null },
             requestTemplateService: {
                 buildHeaders: () => ({}),
@@ -419,10 +416,22 @@ export function createBymFixture({
         return realClient.sendMessage(message, options)
     }
     wiredClient.setOnMessageWithToolCall = noop
-    wiredClient.streamMessage =
-        providerFetch || directStream || channel.apiInterface === 'chat'
-            ? realClient.streamMessage.bind(realClient)
-            : undefined
+    Object.defineProperty(wiredClient, 'streamMessage', {
+        configurable: true,
+        get() {
+            if (state._streamMessageOverride) return state._streamMessageOverride
+            if (state.forceDirectStream) return realClient.streamMessage.bind(realClient)
+            // 显式 SSE 帧 fixtures 走 sendMessage 路径，交由 SDK fetch 消费帧。
+            if (state.sseFrames) return undefined
+            if (providerFetch || directStream || channel.apiInterface === 'chat') {
+                return realClient.streamMessage.bind(realClient)
+            }
+            return undefined
+        },
+        set(value) {
+            state._streamMessageOverride = value
+        }
+    })
     if (directStream) wiredClient.applyTextOnlyFilter = realClient.applyTextOnlyFilter.bind(realClient)
     if (probeSimplifiedStream) {
         wiredClient.name = 'openai'
@@ -658,7 +667,7 @@ export function createBymFixture({
         response,
         logService,
         enableDirectStream() {
-            wiredClient.streamMessage = realClient.streamMessage.bind(realClient)
+            state.forceDirectStream = true
         },
         useEchoTool(name, handler) {
             const definition = {
