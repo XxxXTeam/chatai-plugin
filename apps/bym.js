@@ -631,6 +631,7 @@ ${contextText}
                     duration: Date.now() - bymStartTime,
                     success: !!replyText,
                     source: 'bym',
+                    stream: chatResult.stream,
                     userId: String(e.user_id),
                     groupId: e.group_id ? String(e.group_id) : null,
                     messages: [{ role: 'user', content: messageText }],
