@@ -270,6 +270,7 @@ function hasTextContent(response) {
  * @param {Function} [params.resolveChannelPrompt] - (channel) => { systemPrompt, systemPromptConfig, transientContextMessages? }
  * @param {Function} [params.resolveThinkingOptions] - (channel) => thinking 选项
  * @param {Function} [params.resolveToolChoiceForChannel] - (channel) => toolChoice
+ * @param {Function} [params.resolveTemperatureForChannel] - (channel, actualModel) => temperature，返回 undefined 时省略
  * @param {Function} [params.resolveChannelForModel] - (model) => Promise<Object|null>，备选/主模型选渠
  * @param {Function} [params.onClientBuilt] - (channel, client) => void，委托器重建客户端后回调
  *   （供调用方补挂中间消息回调等一次性注册逻辑；初始客户端复用时不触发）
@@ -299,6 +300,7 @@ export async function delegateRequest(params) {
         resolveChannelPrompt = null,
         resolveThinkingOptions = null,
         resolveToolChoiceForChannel = null,
+        resolveTemperatureForChannel = null,
         resolveChannelForModel = null,
         onClientBuilt = null,
         modelTestObserver = null,
@@ -870,11 +872,15 @@ export async function delegateRequest(params) {
                 const toolChoicePatch = resolveToolChoiceForChannel
                     ? resolveToolChoiceForChannel(currentChannel)
                     : undefined
+                const actualModel = resolveActualModel(currentChannel, model)
                 const finalOptions = {
                     ...requestOptions,
                     ...thinkingPatch,
                     ...(signal ? { signal } : {}),
-                    model: resolveActualModel(currentChannel, model),
+                    model: actualModel,
+                    ...(typeof resolveTemperatureForChannel === 'function'
+                        ? { temperature: resolveTemperatureForChannel(currentChannel, actualModel) }
+                        : {}),
                     ...(promptState?.systemPrompt !== undefined ? { systemOverride: promptState.systemPrompt } : {}),
                     ...(promptState?.systemPromptConfig !== undefined
                         ? { systemPromptConfig: promptState.systemPromptConfig }

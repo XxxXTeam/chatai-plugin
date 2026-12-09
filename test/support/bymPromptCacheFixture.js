@@ -1,6 +1,7 @@
 // Execute complete current-worktree classes, never import production services.
 // Provider, config, filesystem/DB writes, timers and external services are isolated.
 import assert from 'node:assert/strict'
+import { resolveTemperature } from '../../src/services/llm/TemperatureResolver.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import vm from 'node:vm'
@@ -33,6 +34,7 @@ export function createBymFixture({
     tools = [],
     providerFetch,
     alternativeChannels = [],
+    createAlternateClient,
     directStream = false,
     probeSimplifiedStream = false,
     readPersistedHistory = false,
@@ -486,6 +488,8 @@ export function createBymFixture({
         getSystemPrompt: id => state.presetPrompts[id],
         getChatClient: async () => wiredClient,
         createClient: async options => {
+            const alternateClient = createAlternateClient?.(options)
+            if (alternateClient) return alternateClient
             Object.assign(realClient.options, options)
             realClient.tools = options.preSelectedTools || []
             return wiredClient
@@ -615,7 +619,7 @@ export function createBymFixture({
             getSkillToolConstraints: () => ({}),
             resolveConfiguredThinkingOptions: () => ({}),
             resolveConfiguredToolChoice: () => (tools.length ? { type: 'auto' } : { type: 'none' }),
-            resolveTemperature: () => ({ temperature: 0.7, source: 'fixture' }),
+            resolveTemperature,
             resolveChannelSystemPrompt,
             parsePersonalTagDefinitions: prompt =>
                 prompt.includes('TAG_DEFINITION') ? new Map([['tag', {}]]) : new Map(),
