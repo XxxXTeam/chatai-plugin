@@ -960,7 +960,9 @@ export async function delegateRequest(params) {
                     }
 
                     const stream = await currentClient.streamMessage(streamHistory, finalOptions)
-                    const captureUsage = recordChatStreamUsage && !lockChannel && currentClient.name === 'openai'
+                    const isClaudeStream = currentClient.name === 'claude'
+                    const captureUsage =
+                        recordChatStreamUsage && !lockChannel && (currentClient.name === 'openai' || isClaudeStream)
                     let streamText = ''
                     let streamUsage = {}
                     for await (const chunk of stream) {
@@ -970,8 +972,12 @@ export async function delegateRequest(params) {
                             streamText += chunk
                         } else if (chunk && typeof chunk === 'object') {
                             if (sensitive && (chunk.type === 'reasoning' || chunk.type === 'reasoning_delta')) continue
-                            if (captureUsage && chunk.type === 'usage') {
-                                streamUsage = readChatStreamUsage(chunk.usage) || streamUsage
+                            if (chunk.type === 'usage') {
+                                if (captureUsage) {
+                                    // Claude emits one sanitized snapshot that can contain only some counters.
+                                    streamUsage =
+                                        (isClaudeStream ? chunk.usage : readChatStreamUsage(chunk.usage)) || streamUsage
+                                }
                                 continue
                             }
                             const piece = chunk.text ?? chunk.content ?? chunk.delta?.content ?? ''

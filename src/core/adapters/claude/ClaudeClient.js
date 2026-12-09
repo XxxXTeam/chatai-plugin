@@ -424,7 +424,24 @@ export class ClaudeClient extends AbstractClient {
 
         async function* generator() {
             const toolBlocks = new Map()
+            const usage = {}
+            const usageFields = {
+                input_tokens: 'prompt_tokens',
+                output_tokens: 'completion_tokens',
+                cache_read_input_tokens: 'cacheReadTokens',
+                cache_creation_input_tokens: 'cacheWriteTokens'
+            }
             for await (const event of stream) {
+                if (event.type === 'message_start' || event.type === 'message_delta') {
+                    const frameUsage = event.type === 'message_start' ? event.message?.usage : event.usage
+                    // Claude reports cumulative snapshots, often with only some counters in the delta.
+                    for (const [field, target] of Object.entries(usageFields)) {
+                        if (field === 'output_tokens' && event.type === 'message_start') continue
+                        const count = frameUsage?.[field]
+                        if (Number.isSafeInteger(count) && count >= 0) usage[target] = count
+                    }
+                    continue
+                }
                 if (event.type === 'content_block_start' && event.content_block?.type === 'tool_use') {
                     toolBlocks.set(event.index, {
                         id: event.content_block.id,
@@ -457,6 +474,13 @@ export class ClaudeClient extends AbstractClient {
             if (toolCalls.length > 0) {
                 yield { type: 'tool_calls', toolCalls }
             }
+            const { prompt_tokens, completion_tokens } = usage
+            if (prompt_tokens !== undefined && completion_tokens !== undefined) {
+                const total = prompt_tokens + completion_tokens
+                if (Number.isSafeInteger(total)) usage.totalTokens = total
+                else delete usage.completion_tokens
+            }
+            if (Object.keys(usage).length > 0) yield { type: 'usage', usage }
         }
 
         return generator()

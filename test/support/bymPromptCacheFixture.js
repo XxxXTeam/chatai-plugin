@@ -33,6 +33,7 @@ export function createBymFixture({
     tools = [],
     providerFetch,
     alternativeChannels = [],
+    clientForChannel,
     directStream = false,
     probeSimplifiedStream = false,
     readPersistedHistory = false,
@@ -486,6 +487,8 @@ export function createBymFixture({
         getSystemPrompt: id => state.presetPrompts[id],
         getChatClient: async () => wiredClient,
         createClient: async options => {
+            const client = clientForChannel?.(options.channel ?? channel)
+            if (client) return client
             Object.assign(realClient.options, options)
             realClient.tools = options.preSelectedTools || []
             return wiredClient
