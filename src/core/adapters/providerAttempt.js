@@ -1,28 +1,46 @@
-// 仅记忆委托可启用；Symbol 不会被 JSON 配置、请求体模板或 SDK payload 透传为参数。
+// Internal options; Symbols are not serialized into request payloads.
 export const ENFORCE_MEMORY_OUTPUT_LIMIT = Symbol('enforceMemoryOutputLimit')
+export const USAGE_REQUEST_SNAPSHOT = Symbol('usageRequestSnapshot')
 
-// Opt-in by memory delegation. Only count a request about to reach fetch.
-export function observeProviderFetch(fetchFn, attempt, describe = describeJsonRequest) {
-    if (!attempt) return fetchFn
+// Reuse the serialized string without copying it. Large tool catalogs can exceed 256 KiB.
+// Skip very large bodies and never consume streams solely to keep an error detail.
+const MAX_USAGE_BODY = 2 * 1024 * 1024
+
+export function observeProviderFetch(fetchFn, attempt, describe = describeJsonRequest, snapshot) {
+    if (!attempt && !snapshot) return fetchFn
     return async (url, init) => {
         const request = url instanceof Request ? url : undefined
-        const transportSignal = init?.signal ?? request?.signal
-        attempt.signal?.throwIfAborted()
-        transportSignal?.throwIfAborted()
-        attempt.start(
-            describe(url, init),
-            init?.headers ?? request?.headers,
-            init?.body,
-            () => transportSignal?.aborted === true
-        )
+        const headers = init?.headers ?? request?.headers
+        if (attempt) {
+            const transportSignal = init?.signal ?? request?.signal
+            attempt.signal?.throwIfAborted()
+            transportSignal?.throwIfAborted()
+            attempt.start(describe(url, init), headers, init?.body, () => transportSignal?.aborted === true)
+        }
+        // Continuations reuse the hook; a failed fetch must not inherit the previous response's ID.
+        if (snapshot) {
+            const body = init?.body
+            snapshot.request = typeof body === 'string' && body.length <= MAX_USAGE_BODY ? { body, headers } : null
+            snapshot.status = snapshot.requestId = null
+        }
         const response = await fetchFn(url, init)
         const requestId =
             response.headers.get('x-request-id') ||
             response.headers.get('request-id') ||
             response.headers.get('x-goog-request-id')
-        attempt.metadata({ status: response.status, requestId })
+        if (snapshot) {
+            snapshot.status = response.status
+            snapshot.requestId = normalizeProviderRequestId(
+                requestId || response.headers.get('new-api-request-id') || response.headers.get('x-oneapi-request-id')
+            )
+        }
+        attempt?.metadata({ status: response.status, requestId })
         return response
     }
+}
+
+export function normalizeProviderRequestId(value) {
+    return typeof value === 'string' && /^[a-z\d][\w.-]{5,199}$/i.test(value) ? value : null
 }
 
 const AUTH_HEADER = /(?:^|[-_])(?:authorization|auth|token|key|credential)(?:[-_]|$)/i

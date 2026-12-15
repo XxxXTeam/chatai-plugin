@@ -12,7 +12,7 @@ import { getFromChaiteConverter, getFromChaiteToolConverter, getIntoChaiteConver
 import './converter.js'
 import { statsService } from '../../../services/stats/StatsService.js'
 import { resolveToolChoice, generateDeterministicToolCallId } from '../tooling.js'
-import { observeProviderFetch, providerRequestOptions } from '../providerAttempt.js'
+import { USAGE_REQUEST_SNAPSHOT, observeProviderFetch, providerRequestOptions } from '../providerAttempt.js'
 
 const logger = chatLogger
 
@@ -42,10 +42,12 @@ async function generateObservedContent(apiKey, model, contents, settings, option
     const { signal, timeout } = providerRequestOptions(options, settings?.timeout)
     const transportSignal =
         timeout > 0 ? AbortSignal.any([signal, AbortSignal.timeout(timeout)].filter(Boolean)) : signal
-    const observedFetch = observeProviderFetch(fetch, options.providerAttempt, () => ({
-        effectiveModel: model.model.replace(/^models\//, ''),
-        stream: false
-    }))
+    const observedFetch = observeProviderFetch(
+        fetch,
+        options.providerAttempt,
+        () => ({ effectiveModel: model.model.replace(/^models\//, ''), stream: false }),
+        options[USAGE_REQUEST_SNAPSHOT]
+    )
     const response = await observedFetch(url, {
         method: 'POST',
         headers,

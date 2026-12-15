@@ -8,6 +8,7 @@ const logger = chatLogger
 import { redisClient } from '../../core/cache/RedisClient.js'
 import { encode } from 'gpt-tokenizer'
 import { sanitizeToolResultForLog } from '../../core/utils/toolResult.js'
+import { usageFailureLabel } from './UsageFailure.js'
 
 const STATS_KEY = 'chaite:usage_stats'
 const STATS_LIST_KEY = 'chaite:usage_list'
@@ -89,6 +90,7 @@ class UsageStats {
         const summary = { ...record }
         delete summary.request
         delete summary.response
+        if (typeof summary.error === 'string') summary.error = summary.error.slice(0, 500)
         return summary
     }
 
@@ -428,7 +430,12 @@ class UsageStats {
             reasoningTokens: record.reasoningTokens || 0,
             duration: record.duration || 0,
             success: isSuccess,
-            error: record.error ? String(record.error).substring(0, 500) : null,
+            error:
+                !isSuccess && typeof record.usageError === 'string' && record.usageError
+                    ? record.usageError.slice(0, 2048)
+                    : record.error
+                      ? String(record.error).slice(0, 500)
+                      : null,
             retryCount: record.retryCount || 0,
             channelSwitched: record.channelSwitched || false,
             fallbackUsed: record.fallbackUsed || false,
@@ -607,12 +614,13 @@ class UsageStats {
     _slimDetail(record) {
         const detail = {
             ...record,
+            ...(record.success === false && { error: usageFailureLabel(record.error) }),
             request: record.request ? sanitizeToolResultForLog(record.request) : null,
             response: record.response ? sanitizeToolResultForLog(record.response) : null
         }
         if (JSON.stringify(detail).length > MAX_REQUEST_CHARS) {
             return {
-                ...record,
+                ...detail,
                 request: { truncated: true, preview: JSON.stringify(detail.request).substring(0, 2000) },
                 response: null
             }

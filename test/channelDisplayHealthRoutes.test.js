@@ -14,6 +14,8 @@ import {
 } from '../src/services/health/ChannelDisplayHealthStore.js'
 import * as retryPolicy from '../src/services/llm/BackoffPolicy.js'
 import { sanitizeToolResultForLog } from '../src/core/utils/toolResult.js'
+import { EMPTY_USAGE_REPLY, formatUsageProviderError, usageFailureLabel } from '../src/services/stats/UsageFailure.js'
+import { USAGE_REQUEST_SNAPSHOT } from '../src/core/adapters/providerAttempt.js'
 import { createModelTestUsage } from '../src/services/routes/modelTestUsage.js'
 
 const sourceRoot = path.resolve('src/services/routes')
@@ -113,6 +115,9 @@ function offlineModelDelegate(manager, createClient, { maxRetries = 1, emptyRetr
         reportError: () => managerEvents.push('error')
     })
     const delegateRequest = offlineModule('llm/LlmDelegator.js', 'delegateRequest', {
+        formatUsageProviderError,
+        USAGE_REQUEST_SNAPSHOT,
+        EMPTY_USAGE_REPLY,
         channelManager: manager,
         LlmService: { createClient },
         config: { get: () => ({ enabled: false, maxRetries, emptyRetries }) },
@@ -128,6 +133,7 @@ function offlineModelDelegate(manager, createClient, { maxRetries = 1, emptyRetr
 function offlineUsageHistory() {
     const rows = []
     const usageStats = offlineModule('stats/UsageStats.js', 'usageStats', {
+        usageFailureLabel,
         redisClient: {
             isConnected: true,
             async lpush(_key, json) {
