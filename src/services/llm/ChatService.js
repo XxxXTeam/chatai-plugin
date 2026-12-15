@@ -1267,6 +1267,13 @@ export class ChatService {
                     initialModel: llmModel,
                     clientBaseOptions: clientOptions,
                     requestOptions,
+                    resolveTemperatureForChannel: (targetChannel, targetModel) =>
+                        resolveTemperature({
+                            actualModel: targetModel,
+                            requestOptions: { temperature: overrideTemperature },
+                            preset: currentPreset,
+                            channel: targetChannel
+                        }).temperature,
                     resolveChannelPrompt,
                     resolveThinkingOptions,
                     resolveToolChoiceForChannel,

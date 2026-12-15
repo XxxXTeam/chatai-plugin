@@ -1,6 +1,7 @@
 // Execute complete current-worktree classes, never import production services.
 // Provider, config, filesystem/DB writes, timers and external services are isolated.
 import assert from 'node:assert/strict'
+import { resolveTemperature } from '../../src/services/llm/TemperatureResolver.js'
 import { EMPTY_USAGE_REPLY, formatUsageProviderError } from '../../src/services/stats/UsageFailure.js'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -629,7 +630,7 @@ export function createBymFixture({
             getSkillToolConstraints: () => ({}),
             resolveConfiguredThinkingOptions: () => ({}),
             resolveConfiguredToolChoice: () => (tools.length ? { type: 'auto' } : { type: 'none' }),
-            resolveTemperature: () => ({ temperature: 0.7, source: 'fixture' }),
+            resolveTemperature,
             resolveChannelSystemPrompt,
             parsePersonalTagDefinitions: prompt =>
                 prompt.includes('TAG_DEFINITION') ? new Map([['tag', {}]]) : new Map(),
