@@ -12,7 +12,7 @@ import {
 import { getFromChaiteConverter, getFromChaiteToolConverter, getIntoChaiteConverter } from '../../utils/converter.js'
 import './converter.js'
 import { mergeToolDefinitions, resolveToolChoice } from '../tooling.js'
-import { observeProviderFetch, providerRequestOptions } from '../providerAttempt.js'
+import { USAGE_REQUEST_SNAPSHOT, observeProviderFetch, providerRequestOptions } from '../providerAttempt.js'
 
 const logger = chatLogger
 
@@ -119,7 +119,7 @@ export class ClaudeClient extends AbstractClient {
         return path
     }
 
-    buildClaudeClientOptions(apiKey, endpointMap = {}, providerAttempt = null) {
+    buildClaudeClientOptions(apiKey, endpointMap = {}, providerAttempt = null, snapshot) {
         const baseURL = this.baseUrl ? this.baseUrl.replace(/\/v1\/?$/i, '') : undefined
         const baseUrlClean = baseURL?.replace(/\/+$/, '') || ''
         const clientOptions = { apiKey, baseURL }
@@ -151,7 +151,7 @@ export class ClaudeClient extends AbstractClient {
         clientOptions.maxRetries = 0
         const entries = Object.entries(endpointMap).filter(([, endpointPath]) => endpointPath)
 
-        const auditedFetch = observeProviderFetch(fetch, providerAttempt)
+        const auditedFetch = observeProviderFetch(fetch, providerAttempt, undefined, snapshot)
         if (baseUrlClean && entries.length > 0) {
             const basePath = new URL(baseUrlClean).pathname.replace(/\/+$/, '')
             clientOptions.fetch = async (url, init) => {
@@ -173,7 +173,7 @@ export class ClaudeClient extends AbstractClient {
                 logger.debug(`[Claude适配器] 使用自定义端点: ${targetUrl}`)
                 return auditedFetch(targetUrl, init)
             }
-        } else if (providerAttempt) {
+        } else if (providerAttempt || snapshot) {
             clientOptions.fetch = auditedFetch
         }
 
@@ -201,7 +201,8 @@ export class ClaudeClient extends AbstractClient {
         const clientOptions = this.buildClaudeClientOptions(
             apiKey,
             this.getClaudeEndpointMap(),
-            options.providerAttempt
+            options.providerAttempt,
+            options[USAGE_REQUEST_SNAPSHOT]
         )
         if (sensitive) clientOptions.logLevel = 'off'
         const client = new Anthropic(clientOptions)
@@ -356,7 +357,12 @@ export class ClaudeClient extends AbstractClient {
      */
     async streamMessage(histories, options) {
         const apiKey = await import('../../utils/helpers.js').then(m => m.getKey(this.apiKey, this.multipleKeyStrategy))
-        const clientOptions = this.buildClaudeClientOptions(apiKey, this.getClaudeEndpointMap())
+        const clientOptions = this.buildClaudeClientOptions(
+            apiKey,
+            this.getClaudeEndpointMap(),
+            null,
+            options[USAGE_REQUEST_SNAPSHOT]
+        )
         if (Array.isArray(options.historyUserContent)) clientOptions.logLevel = 'off'
         const client = new Anthropic(clientOptions)
 

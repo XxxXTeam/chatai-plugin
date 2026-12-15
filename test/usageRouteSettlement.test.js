@@ -122,13 +122,19 @@ for (const source of ['chat', 'bym']) {
         ])
     })
 
-    test(`${source} keeps one terminal failure row with routing and fixed error category`, async () => {
+    test(`${source} keeps one terminal failure row and does not copy echoed request text into it`, async () => {
         const f = fixture()
-        f.state.providerFetch = providerError
+        f.state.providerFetch = payload => {
+            assert.ok(JSON.stringify(payload.messages).includes(retryMarker))
+            return providerError()
+        }
         if (source === 'bym') {
-            assert.equal(await f.runBym(groupEvent(), () => assert.fail('must not post a reply')), false)
+            assert.equal(
+                await f.runBym({ ...groupEvent(), msg: retryMarker }, () => assert.fail('must not post a reply')),
+                false
+            )
         } else {
-            await assert.rejects(f.send({ skipStats: false }), { status: 400 })
+            await assert.rejects(f.send({ skipStats: false, message: retryMarker }), { status: 400 })
         }
         assert.equal(f.wires.length, 2)
         assert.equal(f.usageRecords.length, 1)
@@ -137,8 +143,8 @@ for (const source of ['chat', 'bym']) {
             [r.source, r.success, r.channelId, r.requestedModel, r.stream, r.retryCount],
             [source, false, f.channel.id, 'fixture-model', false, 1]
         )
-        assert.equal(r.error, 'client')
-        assert.ok(!JSON.stringify(r).includes(retryMarker))
+        assert.equal(r.error, '400 上游错误正文可能包含请求内容，已省略')
+        assert.ok(!JSON.stringify(r.switchChain).includes(retryMarker))
         assert.deepEqual(r.switchChain, [
             '初始: Offline BYM @ fixture-model',
             '重试: Offline BYM #1 (client)',
