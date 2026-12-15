@@ -330,6 +330,7 @@ export async function delegateRequest(params) {
         })
     }
     const testObserver = lockChannel ? modelTestObserver : null
+    const chatRoute = !lockChannel && (source === 'chat' || isBym)
     // 调用方未显式给模型时，从请求选项/初始客户端渠道信息兜底
     // （如测试进程 config 为空、总结入口只传 requestOptions 的场景）
     let resolvedInitialModel = initialModel
@@ -347,6 +348,11 @@ export async function delegateRequest(params) {
     let currentUsageFailure = null
     let routeReportedModel = null
     let settledWithResponse = false
+    // Responses 直流全程只有空正文时，用于让上层区分合成失败与真实请求异常。
+    let onlyEmptyResponses = true
+    let emptyResponsesError
+    // 跨尝试保留最近一次带用量的空流用量，避免最后一次无 usage 时丢失。
+    let emptyUsageForTrace
     let channelSwitched = false
     let keyRotationReason
     const publishRoute = () => {
@@ -377,6 +383,8 @@ export async function delegateRequest(params) {
                                   : null),
                     priorUsageError: settledWithResponse && !signal?.aborted ? latestUsageFailure : null,
                     keyIndex: lastAdapterRoute?.keyIndex,
+                    ...(emptyResponsesError && { emptyResponsesError }),
+                    ...(routeFailureReason === 'empty' && emptyUsageForTrace ? { emptyUsage: emptyUsageForTrace } : {}),
                     fallbackUsed: Boolean(lastAdapterRoute?.fallbackUsed),
                     channelSwitched:
                         channelSwitched ||
@@ -877,7 +885,9 @@ export async function delegateRequest(params) {
                 }
                 if (!currentClient) {
                     clientChannelSignature = captureChannelSignature(currentChannel)
-                    const requestMeta = onProviderAttempt ? { model, keyIndex: currentKeyIndex } : { model }
+                    // 选 Key 已在进入渠道或轮换时完成；再次按 failover 策略选择会退回首把。
+                    const requestMeta =
+                        onProviderAttempt || chatRoute ? { model, keyIndex: currentKeyIndex } : { model }
                     const built = await (clientFactory || buildClientForChannel)(
                         currentChannel,
                         clientBaseOptions,
@@ -889,7 +899,10 @@ export async function delegateRequest(params) {
                     }
                     currentClient = built.client
                     routeKeyIndex = built.keyIndex ?? currentKeyIndex
-                    if (onProviderAttempt && Number.isInteger(built.keyIndex)) currentKeyIndex = built.keyIndex
+                    if ((onProviderAttempt || chatRoute) && Number.isInteger(built.keyIndex)) {
+                        currentKeyIndex = built.keyIndex
+                        markKeyTried(currentChannel.id, currentKeyIndex)
+                    }
                     if (testObserver) {
                         const { keyIndex, keyName, strategy } = built
                         builtKeyInfo = { keyIndex, keyName, strategy }
@@ -936,16 +949,19 @@ export async function delegateRequest(params) {
                     !isBym &&
                     !lockChannel &&
                     currentClient.name === 'openai' &&
-                    finalOptions.stream === true &&
-                    !currentClient.shouldUseOpenAIResponses?.(finalOptions)
-                // streamMessage 只暴露工具事件；sendMessage 才负责执行与续传，并保留 stream:true。
+                    finalOptions.stream === true
+                // Responses 与 Chat Completions 都需要有效正文；仅后者使用流式工具循环。
+                const isResponsesStream =
+                    isRegularOpenAIStream && currentClient.shouldUseOpenAIResponses?.(finalOptions)
                 const useToolLoop =
                     isRegularOpenAIStream &&
+                    !isResponsesStream &&
                     currentClient.tools?.length > 0 &&
                     normalizeToolChoice(
                         finalOptions.tool_choice ?? finalOptions.toolChoice ?? currentClient.options?.toolChoice
                     )?.type !== 'none'
                 const useStream = Boolean(finalOptions?.stream) && typeof currentClient.streamMessage === 'function'
+                if (!useStream || !isResponsesStream) onlyEmptyResponses = false
                 target.effectiveModel = finalOptions.model
                 const previousKeyIndex = lastAdapterRoute?.keyIndex
                 if (
@@ -955,6 +971,9 @@ export async function delegateRequest(params) {
                     Number.isInteger(previousKeyIndex) &&
                     Number.isInteger(routeKeyIndex)
                 ) {
+                    if (chatRoute && !clientFactory && currentChannel.apiKeys?.[routeKeyIndex]) {
+                        channelManager.recordSelectedKey(currentChannel, routeKeyIndex)
+                    }
                     switchChain.push({
                         type: 'key',
                         channel: routeChannelLabel(currentChannel),
@@ -1006,8 +1025,12 @@ export async function delegateRequest(params) {
                     let streamText = ''
                     let streamUsage = {}
                     for await (const chunk of stream) {
-                        if (isBym && (chunk?.type === 'reasoning' || chunk?.type === 'reasoning_delta')) continue
-                        if (isRegularOpenAIStream && chunk?.type === 'reasoning') continue
+                        if (
+                            (isRegularOpenAIStream || isBym || sensitive) &&
+                            (chunk?.type === 'reasoning' || chunk?.type === 'reasoning_delta')
+                        ) {
+                            continue
+                        }
                         if (typeof chunk === 'string') {
                             streamText += chunk
                         } else if (chunk && typeof chunk === 'object') {
@@ -1025,9 +1048,16 @@ export async function delegateRequest(params) {
                         }
                     }
                     result = {
-                        contents: isBym && !streamText.trim() ? [] : [{ type: 'text', text: streamText }],
+                        contents:
+                            (isRegularOpenAIStream || isBym) && !streamText.trim()
+                                ? []
+                                : [{ type: 'text', text: streamText }],
                         model: finalOptions.model,
                         usage: streamUsage
+                    }
+                    // 空流耗尽会抛错；只保留最后一次发送的规范化用量，不能带到下一渠道。
+                    if (isResponsesStream && !result.contents.length && streamUsage.prompt_tokens !== undefined) {
+                        emptyUsageForTrace = streamUsage
                     }
                 } else {
                     if (useToolLoop) {
@@ -1084,6 +1114,7 @@ export async function delegateRequest(params) {
                             } catch {}
                         }
                     }
+                    onlyEmptyResponses = false
                     channelManager.resetChannelError(currentChannel.id)
                     channelManager.reportSuccess(currentChannel.id)
                     if (clientChannelSignature) {
@@ -1167,6 +1198,7 @@ export async function delegateRequest(params) {
                 if (isBym && useStream) return emptyBymDirectStream
                 break
             } catch (error) {
+                onlyEmptyResponses = false
                 signal?.throwIfAborted()
                 if (testObserver?.shouldCancelBeforeSend?.()) return null
                 const errorType = error.code === MODEL_MISMATCH ? 'model-mismatch' : classifyRetryError(error).type
@@ -1318,6 +1350,7 @@ export async function delegateRequest(params) {
                 break
             }
 
+            if (routeFailureReason !== 'empty') onlyEmptyResponses = false
             if (!response && !lastError) {
                 lastError = noResponseError = new Error(`模型 ${model} 无有效响应`)
             }
@@ -1347,6 +1380,7 @@ export async function delegateRequest(params) {
                 }
             }
         }
+        if (onlyEmptyResponses && !signal?.aborted) emptyResponsesError = lastError
     } catch (error) {
         routeFailureReason ||= traceErrorCategory(error)
         throw sensitive || onProviderAttempt ? safeError(error, classifyRetryError(error).type) : error

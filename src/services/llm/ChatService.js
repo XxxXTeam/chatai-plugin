@@ -112,6 +112,7 @@ export class ChatService {
             return await this._sendMessageImpl(options, scope)
         } catch (error) {
             if (error instanceof EmptyBymDirectStreamError) throw error
+            if (error && error === scope.emptyResponsesError) throw error
             const autoCleanConfig = config.get('features.autoCleanOnError')
             const autoCleanEnabled = autoCleanConfig?.enabled === true
 
@@ -143,7 +144,8 @@ export class ChatService {
     /**
      * sendMessage的内部实现
      */
-    async _sendMessageImpl(options, { conversationId, groupId, userId: cleanUserId }) {
+    async _sendMessageImpl(options, scope) {
+        const { conversationId, groupId, userId: cleanUserId } = scope
         const {
             userId,
             message,
@@ -1407,6 +1409,7 @@ export class ChatService {
             }
         } catch (err) {
             // 委托器保留原有异常契约，路由轨迹则由结算回调给出。
+            if (err && err === routeTrace?.emptyResponsesError) scope.emptyResponsesError = err
             lastError = lastError || err
             throw err
         } finally {
@@ -1470,7 +1473,7 @@ export class ChatService {
                 switchChain: formattedSwitchChain,
                 success: requestSuccess,
                 error: errorMessage,
-                apiUsage: finalUsage
+                apiUsage: finalUsage ?? routeTrace?.emptyUsage ?? null
             }
             if (typeof onRouteTrace === 'function') {
                 try {
@@ -1487,14 +1490,13 @@ export class ChatService {
             }
 
             // 委托器已统一 startRequest/endRequest；此处仅补充渠道使用统计
-            if (channel) {
-                if (finalUsage) {
-                    channelManager.reportUsage(actualUsedChannel?.id || channel.id, finalUsage?.totalTokens || 0)
-                }
-                // 成功时重置渠道错误计数
-                if (finalResponse?.length > 0) {
-                    channelManager.reportSuccess(actualUsedChannel?.id || channel.id)
-                }
+            // 与既有统计口径一致：只有成功请求计入渠道用量/配额，失败空流仅进调用记录。
+            if (requestSuccess && routeStats.channelId && routeStats.apiUsage) {
+                channelManager.reportUsage(routeStats.channelId, routeStats.apiUsage.totalTokens || 0)
+            }
+            // 成功时重置渠道错误计数
+            if (channel && finalResponse?.length > 0) {
+                channelManager.reportSuccess(actualUsedChannel?.id || channel.id)
             }
 
             // 记录统计（使用统一入口）
