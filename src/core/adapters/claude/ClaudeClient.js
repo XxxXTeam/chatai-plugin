@@ -12,7 +12,7 @@ import {
 import { getFromChaiteConverter, getFromChaiteToolConverter, getIntoChaiteConverter } from '../../utils/converter.js'
 import './converter.js'
 import { mergeToolDefinitions, resolveToolChoice } from '../tooling.js'
-import { observeProviderFetch, providerRequestOptions } from '../providerAttempt.js'
+import { USAGE_REQUEST_SNAPSHOT, observeProviderFetch, providerRequestOptions } from '../providerAttempt.js'
 
 const logger = chatLogger
 
@@ -119,7 +119,7 @@ export class ClaudeClient extends AbstractClient {
         return path
     }
 
-    buildClaudeClientOptions(apiKey, endpointMap = {}, providerAttempt = null) {
+    buildClaudeClientOptions(apiKey, endpointMap = {}, providerAttempt = null, snapshot) {
         const baseURL = this.baseUrl ? this.baseUrl.replace(/\/v1\/?$/i, '') : undefined
         const baseUrlClean = baseURL?.replace(/\/+$/, '') || ''
         const clientOptions = { apiKey, baseURL }
@@ -151,7 +151,7 @@ export class ClaudeClient extends AbstractClient {
         clientOptions.maxRetries = 0
         const entries = Object.entries(endpointMap).filter(([, endpointPath]) => endpointPath)
 
-        const auditedFetch = observeProviderFetch(fetch, providerAttempt)
+        const auditedFetch = observeProviderFetch(fetch, providerAttempt, undefined, snapshot)
         if (baseUrlClean && entries.length > 0) {
             const basePath = new URL(baseUrlClean).pathname.replace(/\/+$/, '')
             clientOptions.fetch = async (url, init) => {
@@ -173,7 +173,7 @@ export class ClaudeClient extends AbstractClient {
                 logger.debug(`[Claude适配器] 使用自定义端点: ${targetUrl}`)
                 return auditedFetch(targetUrl, init)
             }
-        } else if (providerAttempt) {
+        } else if (providerAttempt || snapshot) {
             clientOptions.fetch = auditedFetch
         }
 
@@ -201,7 +201,8 @@ export class ClaudeClient extends AbstractClient {
         const clientOptions = this.buildClaudeClientOptions(
             apiKey,
             this.getClaudeEndpointMap(),
-            options.providerAttempt
+            options.providerAttempt,
+            options[USAGE_REQUEST_SNAPSHOT]
         )
         if (sensitive) clientOptions.logLevel = 'off'
         const client = new Anthropic(clientOptions)
@@ -356,7 +357,12 @@ export class ClaudeClient extends AbstractClient {
      */
     async streamMessage(histories, options) {
         const apiKey = await import('../../utils/helpers.js').then(m => m.getKey(this.apiKey, this.multipleKeyStrategy))
-        const clientOptions = this.buildClaudeClientOptions(apiKey, this.getClaudeEndpointMap())
+        const clientOptions = this.buildClaudeClientOptions(
+            apiKey,
+            this.getClaudeEndpointMap(),
+            null,
+            options[USAGE_REQUEST_SNAPSHOT]
+        )
         if (Array.isArray(options.historyUserContent)) clientOptions.logLevel = 'off'
         const client = new Anthropic(clientOptions)
 
@@ -424,7 +430,24 @@ export class ClaudeClient extends AbstractClient {
 
         async function* generator() {
             const toolBlocks = new Map()
+            const usage = {}
+            const usageFields = {
+                input_tokens: 'prompt_tokens',
+                output_tokens: 'completion_tokens',
+                cache_read_input_tokens: 'cacheReadTokens',
+                cache_creation_input_tokens: 'cacheWriteTokens'
+            }
             for await (const event of stream) {
+                if (event.type === 'message_start' || event.type === 'message_delta') {
+                    const frameUsage = event.type === 'message_start' ? event.message?.usage : event.usage
+                    // Claude reports cumulative snapshots, often with only some counters in the delta.
+                    for (const [field, target] of Object.entries(usageFields)) {
+                        if (field === 'output_tokens' && event.type === 'message_start') continue
+                        const count = frameUsage?.[field]
+                        if (Number.isSafeInteger(count) && count >= 0) usage[target] = count
+                    }
+                    continue
+                }
                 if (event.type === 'content_block_start' && event.content_block?.type === 'tool_use') {
                     toolBlocks.set(event.index, {
                         id: event.content_block.id,
@@ -457,6 +480,13 @@ export class ClaudeClient extends AbstractClient {
             if (toolCalls.length > 0) {
                 yield { type: 'tool_calls', toolCalls }
             }
+            const { prompt_tokens, completion_tokens } = usage
+            if (prompt_tokens !== undefined && completion_tokens !== undefined) {
+                const total = prompt_tokens + completion_tokens
+                if (Number.isSafeInteger(total)) usage.totalTokens = total
+                else delete usage.completion_tokens
+            }
+            if (Object.keys(usage).length > 0) yield { type: 'usage', usage }
         }
 
         return generator()

@@ -59,7 +59,7 @@ for (const [scope, temperatureOverride] of [
                     overrides: { modelMapping: { [fallbackModel]: actualModel }, ...temperatureOverride }
                 }
             ],
-            createAlternateClient: options => (options.adapterType === 'claude' ? client : undefined)
+            clientForChannel: channel => (channel?.adapterType === 'claude' ? client : undefined)
         })
         fixture.state.jsonReply = () => Response.json({ error: { message: 'Fixture primary failed' } }, { status: 400 })
 

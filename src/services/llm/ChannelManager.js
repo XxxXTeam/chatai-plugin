@@ -1132,24 +1132,13 @@ export class ChannelManager {
             k => (typeof k === 'string' && k === keyValue) || (typeof k === 'object' && k.key === keyValue)
         )
 
-        // 记录使用
-        if (recordUsage && typeof selectedKey === 'object') {
-            selectedKey.usageCount = (selectedKey.usageCount || 0) + 1
-            selectedKey.lastUsed = Date.now()
-        }
         const keyDisplay = keyName || `Key#${originalIndex + 1}`
+        this.recordSelectedKey(channel, originalIndex, selectedKey, recordUsage)
         const keyPreview = keyValue ? `${keyValue.slice(0, 8)}...${keyValue.slice(-4)}` : 'N/A'
         if (channel.apiKeys && channel.apiKeys.length > 1) {
             logger.info(`[ChannelManager] 使用 ${channel.name} 的 ${keyDisplay} (${keyPreview}), 策略: ${strategy}`)
         } else {
             logger.debug(`[ChannelManager] 使用 ${channel.name} 的 ${keyDisplay} (${keyPreview})`)
-        }
-
-        // 保存到channel以便后续获取
-        channel.lastUsedKey = {
-            keyIndex: originalIndex,
-            keyName: keyDisplay,
-            strategy
         }
 
         return {
@@ -1158,6 +1147,25 @@ export class ChannelManager {
             keyObj: selectedKey,
             keyName: keyDisplay, // 返回key名称
             strategy // 返回使用的策略
+        }
+    }
+
+    /**
+     * 记录本次实际使用的 Key（复用已选 Key 时调用，不再执行选择策略）。
+     * @param {Object} channel
+     * @param {number} keyIndex - apiKeys 中的真实索引
+     * @param {string|Object} [key] - 已选 Key
+     * @param {boolean} [recordUsage=true] - 是否累加使用次数
+     */
+    recordSelectedKey(channel, keyIndex, key = channel.apiKeys?.[keyIndex], recordUsage = true) {
+        if (recordUsage && typeof key === 'object') {
+            key.usageCount = (key.usageCount || 0) + 1
+            key.lastUsed = Date.now()
+        }
+        channel.lastUsedKey = {
+            keyIndex,
+            keyName: key?.name || `Key#${keyIndex + 1}`,
+            strategy: channel.strategy || KeyStrategy.ROUND_ROBIN
         }
     }
 
