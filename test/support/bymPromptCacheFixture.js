@@ -1,6 +1,7 @@
 // Execute complete current-worktree classes, never import production services.
 // Provider, config, filesystem/DB writes, timers and external services are isolated.
 import assert from 'node:assert/strict'
+import { EMPTY_USAGE_REPLY, formatUsageProviderError } from '../../src/services/stats/UsageFailure.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import vm from 'node:vm'
@@ -14,6 +15,13 @@ import { detectImageMagicBytes } from '../../src/core/utils/imageMagic.js'
 import { ProactiveChatService } from '../../src/services/group/ProactiveChatService.js'
 import { classifyRetryError, expectRetryable, pickChannelRetryPolicy } from '../../src/services/llm/BackoffPolicy.js'
 import { buildGroupAttention } from '../../src/services/llm/GroupAttention.js'
+import {
+    ENFORCE_MEMORY_OUTPUT_LIMIT,
+    USAGE_REQUEST_SNAPSHOT,
+    observeProviderFetch,
+    projectProviderUsage,
+    providerRequestOptions
+} from '../../src/core/adapters/providerAttempt.js'
 import { normalizeInlineImageContent } from '../../src/services/llm/InlineImageDataUrl.js'
 import { projectLogError } from '../../src/services/stats/LogMetadata.js'
 import { normalizeToolExecutionResult, sanitizeToolResultForLog } from '../../src/core/utils/toolResult.js'
@@ -203,10 +211,6 @@ export function createBymFixture({
     const traceHelper = fs.existsSync(new URL(traceFile, root))
         ? load(traceFile, ['traceBymResponsesPayload'], { logService })
         : { traceBymResponsesPayload: noop }
-    const outputLimitFile = 'src/core/adapters/providerAttempt.js'
-    const outputLimitBinding = fs.existsSync(new URL(outputLimitFile, root))
-        ? load(outputLimitFile, ['ENFORCE_MEMORY_OUTPUT_LIMIT'])
-        : {}
     const switchChainFile = 'src/services/stats/UsageSwitchChain.js'
     const switchChainBindings = fs.existsSync(new URL(switchChainFile, root))
         ? load(switchChainFile, ['formatUsageSwitchChain'])
@@ -220,35 +224,33 @@ export function createBymFixture({
             usage: { input_tokens: 10, output_tokens: 1 }
         }
     }
+    const offlineFetch = async (url, init) => {
+        const parsedUrl = new URL(url)
+        const payload = JSON.parse(init.body)
+        wires.push(payload)
+        if (providerFetch) return providerFetch(parsedUrl, payload)
+        assert.equal(parsedUrl.hostname, 'offline.invalid')
+        if (sdkFetch) return state.providerFetch(payload, wires.length, parsedUrl.pathname)
+        if (state.jsonReply) {
+            const reply = await state.jsonReply(payload, wires.length, parsedUrl.pathname)
+            return reply instanceof Response ? reply : Response.json(reply)
+        }
+        assert.equal(payload.stream, true)
+        const frames = typeof state.sseFrames === 'function' ? state.sseFrames(wires.length) : state.sseFrames
+        const body = frames
+            .map(frame => `${frame.type ? `event: ${frame.type}\n` : ''}data: ${JSON.stringify(frame)}\n\n`)
+            .join('')
+        return new Response(body + 'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } })
+    }
     class FakeSDK {
         constructor(options) {
             if (state.sseFrames || providerFetch || state.jsonReply || sdkFetch) {
                 return new OpenAI({
                     ...options,
                     ...(debugLogging && { logLevel: options.logLevel ?? 'debug', logger }),
-                    maxRetries: 0, // Count plugin retries, not retries hidden inside the SDK.
-                    fetch: async (url, init) => {
-                        const parsedUrl = new URL(url)
-                        const payload = JSON.parse(init.body)
-                        wires.push(payload)
-                        if (providerFetch) return providerFetch(parsedUrl, payload)
-                        assert.equal(parsedUrl.hostname, 'offline.invalid')
-                        if (sdkFetch) return state.providerFetch(payload, wires.length, parsedUrl.pathname)
-                        if (state.jsonReply) {
-                            const reply = await state.jsonReply(payload, wires.length, parsedUrl.pathname)
-                            return reply instanceof Response ? reply : Response.json(reply)
-                        }
-                        assert.equal(payload.stream, true)
-                        const body = state.sseFrames
-                            .map(
-                                frame =>
-                                    `${frame.type ? `event: ${frame.type}\n` : ''}data: ${JSON.stringify(frame)}\n\n`
-                            )
-                            .join('')
-                        return new Response(body + 'data: [DONE]\n\n', {
-                            headers: { 'content-type': 'text/event-stream' }
-                        })
-                    }
+                    // Keep the adapter's observed/custom-endpoint wrapper over the same offline transport.
+                    fetch: options.fetch ?? offlineFetch,
+                    maxRetries: 0 // Count plugin retries, not retries hidden inside the SDK.
                 })
             }
             this.responses = {
@@ -294,7 +296,12 @@ export function createBymFixture({
             ...tooling,
             ...converters,
             ...traceHelper,
-            ...outputLimitBinding,
+            ENFORCE_MEMORY_OUTPUT_LIMIT,
+            USAGE_REQUEST_SNAPSHOT,
+            observeProviderFetch,
+            projectProviderUsage,
+            providerRequestOptions,
+            fetch: offlineFetch,
             OpenAI: FakeSDK,
             chatLogger: logger,
             projectLogError,
@@ -431,7 +438,7 @@ export function createBymFixture({
     // Preserve the adapter identity but expose only sendMessage on the Responses path.
     const wiredClient = Object.create(realClient)
     wiredClient.sendMessage = (message, options) => {
-        const { event: _event, ...snapshot } = options
+        const { event: _event, _beforeStreamChatEffects: _callback, ...snapshot } = options
         finalOptions.push(structuredClone(snapshot))
         return realClient.sendMessage(message, options)
     }
@@ -465,7 +472,7 @@ export function createBymFixture({
     const channelManager = {
         channels: new Map(channels.map(ch => [ch.id, ch])),
         init: async () => {},
-        getBestChannel: model => (managed ? available(model)[0] ?? null : null),
+        getBestChannel: model => (managed ? (available(model)[0] ?? null) : null),
         getAvailableChannels: (model, { excludeChannelId } = {}) =>
             managed ? available(model).filter(candidate => candidate.id !== excludeChannelId) : [],
         getNextAvailableKey: () => null,
@@ -502,6 +509,9 @@ export function createBymFixture({
     const { delegateRequest } = load('src/services/llm/LlmDelegator.js', ['delegateRequest'], {
         chatLogger: logger,
         projectLogError,
+        formatUsageProviderError,
+        EMPTY_USAGE_REPLY,
+        USAGE_REQUEST_SNAPSHOT,
         normalizeToolChoice: tooling.normalizeToolChoice,
         config,
         OpenAIClient,
@@ -576,6 +586,7 @@ export function createBymFixture({
         ['chatService'],
         {
             chatLogger: logger,
+            projectLogError,
             config,
             contextManager,
             LlmService,

@@ -161,11 +161,13 @@ function fixture(
         const target = new URL(url)
         assert.equal(target.protocol, 'https:')
         assert.ok(target.hostname.endsWith('.invalid'))
+        const headers = new Headers(init.headers)
         const request = {
             body: JSON.parse(init.body),
             target,
             signal: init.signal,
-            authorization: new Headers(init.headers).get('authorization')
+            authorization: headers.get('authorization'),
+            headers
         }
         sent.push(request)
         const step = sequence[sent.length - 1]
@@ -273,6 +275,82 @@ test('group memory default stays on the primary model and audits only actual sen
     assert.deepEqual([first.retryCount, second.retryCount], [0, 1])
     assert.ok([first, second].every(row => !row.fallbackUsed && Number.isFinite(row.duration) && row.duration >= 0))
     assert.doesNotMatch(JSON.stringify([first, second]), /private fixture|offline-fixture-alpha/)
+})
+
+test('memory detail keeps the checked provider model catalog beyond the legacy cap', async t => {
+    const key = 'fixture-custom-header-value'
+    const catalog = Array.from({ length: 32 }, (_, index) => `"relay-supported-model-${index}"`).join(', ')
+    const message = `分组内没有账号支持模型 "${primary}"（当前可用：${catalog}）`
+    const failure = () =>
+        Response.json(
+            { error: { message } },
+            {
+                status: 404,
+                headers: { 'New-Api-Request-Id': 'newapi-memory-detail' }
+            }
+        )
+    const f = fixture(t, {
+        channels: [channel('alpha', [primary], { customHeaders: { 'X-Gateway-Token': key } })],
+        sequence: [failure, failure]
+    })
+    const client = await LlmService.getChatClient({ model: primary })
+    await assert.rejects(memorySummarizer.callLLM(marker, client, { groupId: 'group-fixture' }))
+    await f.waitForRecords(2)
+    const rows = f.records()
+    const detail = await route('/usage/record/:id', { params: { id: rows[1].id } })
+    assert.equal(detail.error, `404 ${message} (request id: newapi-memory-detail)`)
+    assert.ok(detail.error.length > 500)
+    assert.ok(!JSON.stringify(rows).includes(key))
+    assert.match(detail.switchChain.at(-1), /^失败:/)
+})
+
+test('memory detail omits both message and ID containing a resolved private header', async t => {
+    const failure = ({ headers }) => {
+        const value = headers.get('x-fixture-token')
+        assert.match(value, /^fixture-\d+-token$/)
+        return Response.json(
+            { error: { message: `unavailable; ${value}` } },
+            {
+                status: 503,
+                headers: { 'Request-Id': value }
+            }
+        )
+    }
+    const f = fixture(t, {
+        channels: [
+            channel('alpha', [primary], { customHeaders: { 'X-Fixture-Token': 'fixture-{{TIMESTAMP}}-token' } })
+        ],
+        sequence: [failure, failure]
+    })
+    const client = await LlmService.getChatClient({ model: primary })
+    await assert.rejects(memorySummarizer.callLLM(marker, client))
+    assert.equal(f.sent.length, 2)
+    await f.waitForRecords(2)
+    for (const row of f.records()) {
+        assert.equal(row.error, '503 上游错误正文可能包含请求内容，已省略')
+        assert.equal(row.request.requestId, null)
+    }
+})
+
+test('group memory usage never stores a private marker echoed only in an HTTP request ID', async t => {
+    const id = 'SYNTHETIC_PRIVATE_GROUP_MEMORY_MARKER'
+    const message = 'unrelated provider quota diagnosis'
+    const failure = ({ body }) => {
+        assert.ok(JSON.stringify(body).includes(id))
+        return Response.json({ error: { message } }, { status: 429, headers: { 'X-Request-Id': id } })
+    }
+    const f = fixture(t, { channels: [channel('alpha', [primary])], sequence: [failure, failure] })
+    await memoryManager.analyzeGroupContext(
+        'group-fixture',
+        groupMessages.map(entry => ({ ...entry, content: id }))
+    )
+    assert.equal(f.sent.length, 2)
+    await f.waitForRecords(2)
+    for (const { id: rowId } of f.records()) {
+        const detail = await route('/usage/record/:id', { params: { id: rowId } })
+        assert.equal(detail.error, '429 上游错误正文可能包含请求内容，已省略')
+        assert.equal(detail.request.requestId, null)
+    }
 })
 
 test('explicit summary backup is the only fallback, with mapped sent model, returned model and usage', async t => {
@@ -1052,10 +1130,12 @@ for (const provider of ['claude', 'gemini']) {
         )
         await f.waitForRecords(2)
         const [first, second] = f.records()
-        assert.deepEqual(
-            [first.success, first.error, first.request.requestId],
-            [false, 'quota', 'req-provider-failure']
+        assert.deepEqual([first.success, first.request.requestId], [false, 'req-provider-failure'])
+        assert.match(
+            first.error,
+            isClaude ? /^429 上游错误正文可能包含请求内容，已省略/ : /^HTTP 429（上游未提供错误正文）/
         )
+        assert.match(first.switchChain.at(-1), /\(quota\)$/)
         assert.deepEqual(
             [second.success, second.request.effectiveModel, second.reportedModel, second.request.requestId],
             [true, 'provider-mapped', `${provider}-reported`, isClaude ? 'req-claude' : 'req-gemini-body']

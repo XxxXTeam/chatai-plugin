@@ -21,7 +21,7 @@
  */
 
 import { setTimeout as sleep } from 'node:timers/promises'
-import { inspectProviderRequest } from '../../core/adapters/providerAttempt.js'
+import { inspectProviderRequest, USAGE_REQUEST_SNAPSHOT } from '../../core/adapters/providerAttempt.js'
 import { chatLogger } from '../../core/utils/logger.js'
 import { LlmService } from './LlmService.js'
 import { channelManager } from './ChannelManager.js'
@@ -29,6 +29,7 @@ import { computeDelay, classifyRetryError, expectRetryable, pickChannelRetryPoli
 import { startModelPassBudget } from './ModelPassBudget.js'
 import { projectLogError } from '../stats/LogMetadata.js'
 import { PromptCacheService } from './PromptCacheService.js'
+import { EMPTY_USAGE_REPLY, formatUsageProviderError, inspectUsageRequest } from '../stats/UsageFailure.js'
 import config from '../../../config/config.js'
 import { channelDisplayHealthStore } from '../health/channelDisplayHealth.js'
 import { getChannelConfigSignature, isRealDelegateSuccessSource } from '../health/ChannelDisplayHealthStore.js'
@@ -342,6 +343,8 @@ export async function delegateRequest(params) {
     let target = { channel: initialChannel, model: resolvedInitialModel }
     let lastAdapterRoute
     let routeFailureReason
+    let latestUsageFailure = null
+    let currentUsageFailure = null
     let routeReportedModel = null
     let settledWithResponse = false
     let channelSwitched = false
@@ -364,6 +367,15 @@ export async function delegateRequest(params) {
                     usedModel: lastAdapterRoute?.model ?? resolvedInitialModel,
                     effectiveModel: lastAdapterRoute?.effectiveModel ?? null,
                     reportedModel: routeReportedModel,
+                    usageError:
+                        settledWithResponse || signal?.aborted
+                            ? null
+                            : currentUsageFailure ||
+                              (routeFailureReason === 'empty'
+                                  ? EMPTY_USAGE_REPLY +
+                                    (latestUsageFailure ? `；最近一次上游错误：${latestUsageFailure}` : '')
+                                  : null),
+                    priorUsageError: settledWithResponse && !signal?.aborted ? latestUsageFailure : null,
                     keyIndex: lastAdapterRoute?.keyIndex,
                     fallbackUsed: Boolean(lastAdapterRoute?.fallbackUsed),
                     channelSwitched:
@@ -489,6 +501,8 @@ export async function delegateRequest(params) {
                     sent,
                     result?.contents
                 )
+                const snapshot = options[USAGE_REQUEST_SNAPSHOT]
+                const inspection = !success ? inspectUsageRequest(snapshot, { channel, client, options }) : null
                 const channelName = routeChannelLabel(channel) || client._channelInfo?.name
                 if (
                     keyRotationReason &&
@@ -520,13 +534,15 @@ export async function delegateRequest(params) {
                     keyIndex,
                     effectiveModel,
                     reportedModel,
-                    requestId,
+                    requestId: !success && requestId ? (inspection?.requestId(requestId) ?? null) : requestId,
                     usage,
                     fallbackUsed: !isMainModel,
                     duration: Date.now() - sent.startedAt,
                     aborted,
                     success,
                     error,
+                    usageError:
+                        !aborted && failure ? formatUsageProviderError(failure, { snapshot, inspection }) : null,
                     switchChain: [
                         ...switchChain.map(step => ({ ...step })),
                         {
@@ -751,6 +767,8 @@ export async function delegateRequest(params) {
             ) {
                 logger.debug(`[LlmDelegator] ${source} 无渠道归属客户端，委托器收口直发: model=${model}`)
                 const privateOptions = { ...requestOptions }
+                const snapshot =
+                    onRouteTrace || onProviderAttempt ? (privateOptions[USAGE_REQUEST_SNAPSHOT] = {}) : null
                 // 兼容入口复用原请求选项，不保证按候选模型发出。
                 const effectiveModel =
                     privateOptions.model || initialClient?._channelInfo?.model || resolvedInitialModel
@@ -765,7 +783,22 @@ export async function delegateRequest(params) {
                     channel: routeChannelLabel(initialChannel),
                     model: effectiveModel
                 })
-                const result = await sendMessage(initialClient, privateOptions, { model, isMainModel })
+                let result
+                try {
+                    result = await sendMessage(initialClient, privateOptions, { model, isMainModel })
+                } catch (error) {
+                    if (onRouteTrace) {
+                        currentUsageFailure = formatUsageProviderError(error, {
+                            channel: initialChannel,
+                            client: initialClient,
+                            options: privateOptions,
+                            snapshot
+                        })
+                    }
+                    throw error
+                } finally {
+                    if (snapshot) snapshot.request = snapshot.requestId = snapshot.status = null
+                }
                 routeReportedModel = result?.model || null
                 if (result?.model) {
                     upstreamReportedModel = result.model
@@ -778,6 +811,7 @@ export async function delegateRequest(params) {
                 return true
             }
             routeFailureReason = 'no-channel'
+            currentUsageFailure = null
             lastError = new Error(lockChannel ? '未找到被测试的锁定渠道' : `未找到支持模型 ${model} 的可用渠道`)
             logger.warn(`[LlmDelegator] ${source} ${lastError.message}`)
             return false
@@ -796,6 +830,7 @@ export async function delegateRequest(params) {
             if (!replacement) {
                 lastError = modelMismatchError(currentChannel.name)
                 routeFailureReason = 'model-mismatch'
+                currentUsageFailure = null
                 logger.warn(
                     `[LlmDelegator] ${source} 首选渠道 ${currentChannel.name} 不支持模型 ${model}，且无其他支持渠道`
                 )
@@ -833,6 +868,9 @@ export async function delegateRequest(params) {
             retryStats.totalAttempts++
             let turnEffectsStarted = false
             target = { channel: currentChannel, model }
+            currentUsageFailure = null
+            let statsOptions
+            let snapshot
             try {
                 if (!lockChannel && channelRegistered && !channelSupportsModel(currentChannel, model)) {
                     throw modelMismatchError(currentChannel.name)
@@ -928,6 +966,8 @@ export async function delegateRequest(params) {
                 const dispatchedKeyRotation = keyRotationReason
                 keyRotationReason = undefined
                 lastAdapterRoute = { ...target, keyIndex: routeKeyIndex, fallbackUsed: !isMainModel }
+                statsOptions = finalOptions
+                if (onRouteTrace || onProviderAttempt) snapshot = finalOptions[USAGE_REQUEST_SNAPSHOT] = {}
                 routeReportedModel = null
                 let result
                 if (useStream && !useToolLoop) {
@@ -1011,7 +1051,9 @@ export async function delegateRequest(params) {
                 }
 
                 const hasToolCalls = result?.toolCallLogs?.length > 0
-                const hasAnyContent = onProviderAttempt ? hasTextContent(result) : isUsableResponse(result, isRegularOpenAIStream)
+                const hasAnyContent = onProviderAttempt
+                    ? hasTextContent(result)
+                    : isUsableResponse(result, isRegularOpenAIStream)
                 if (result && hasAnyContent) {
                     if (
                         !isRegularOpenAIStream &&
@@ -1129,6 +1171,15 @@ export async function delegateRequest(params) {
                 if (testObserver?.shouldCancelBeforeSend?.()) return null
                 const errorType = error.code === MODEL_MISMATCH ? 'model-mismatch' : classifyRetryError(error).type
                 routeFailureReason = errorType
+                if (onRouteTrace && statsOptions) {
+                    currentUsageFailure = formatUsageProviderError(error, {
+                        channel: currentChannel,
+                        client: currentClient,
+                        options: statsOptions,
+                        snapshot
+                    })
+                    if (currentUsageFailure) latestUsageFailure = currentUsageFailure
+                }
                 lastError = sensitive || onProviderAttempt ? safeError(error, errorType) : error
                 const errorMsg = lastError.message || ''
 
@@ -1211,6 +1262,8 @@ export async function delegateRequest(params) {
                     await waitBackoff(retryCount, currentChannel)
                     traceRetry(retryCount, errorType)
                 }
+            } finally {
+                if (snapshot) snapshot.request = snapshot.requestId = snapshot.status = null
             }
         }
 
@@ -1247,6 +1300,7 @@ export async function delegateRequest(params) {
             } catch (error) {
                 if (!budget?.expired() || requestSignal?.aborted) throw error
                 routeFailureReason = 'timeout'
+                currentUsageFailure = null
                 lastError = safeError(error, 'timeout')
                 switchChain.push({ type: 'model-timeout', model })
                 if (isMainModel) mainModelBudgetExpired = true
@@ -1292,7 +1346,6 @@ export async function delegateRequest(params) {
                     })
                 }
             }
-
         }
     } catch (error) {
         routeFailureReason ||= traceErrorCategory(error)

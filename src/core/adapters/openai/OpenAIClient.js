@@ -20,6 +20,7 @@ import { statsService } from '../../../services/stats/StatsService.js'
 import { attachToolMetadata, mergeToolDefinitions, normalizeToolChoice, resolveToolChoice } from '../tooling.js'
 import {
     ENFORCE_MEMORY_OUTPUT_LIMIT,
+    USAGE_REQUEST_SNAPSHOT,
     observeProviderFetch,
     projectProviderUsage,
     providerRequestOptions
@@ -578,7 +579,7 @@ export class OpenAIClient extends AbstractClient {
         return wsConfig.ResponsesWSClass || (await loadResponsesWSClass())
     }
 
-    buildOpenAIClientOptions(apiKey, mergedHeaders, channelProxy, responsePath, providerAttempt) {
+    buildOpenAIClientOptions(apiKey, mergedHeaders, channelProxy, responsePath, providerAttempt, snapshot) {
         const clientOptions = {
             apiKey,
             defaultHeaders: mergedHeaders
@@ -609,7 +610,8 @@ export class OpenAIClient extends AbstractClient {
         const customChatPath = this.endpoints?.chat || this.chatPath
         const customModelsPath = this.endpoints?.models || this.modelsPath
         const customResponsePath = responsePath || this.endpoints?.responses || this.responsePath
-        const observedFetch = providerAttempt ? observeProviderFetch(fetch, providerAttempt) : null
+        const observedFetch =
+            providerAttempt || snapshot ? observeProviderFetch(fetch, providerAttempt, undefined, snapshot) : null
         if (
             customChatPath ||
             customModelsPath ||
@@ -641,7 +643,7 @@ export class OpenAIClient extends AbstractClient {
                 }
                 return (observedFetch || fetch)(newUrl, init)
             }
-        } else if (providerAttempt) {
+        } else if (observedFetch) {
             clientOptions.fetch = observedFetch
         }
 
@@ -1631,7 +1633,8 @@ export class OpenAIClient extends AbstractClient {
             mergedHeaders,
             channelProxy,
             undefined,
-            options.providerAttempt
+            options.providerAttempt,
+            options[USAGE_REQUEST_SNAPSHOT]
         )
         if (sensitive || options.providerAttempt) clientOptions.logLevel = 'off'
         const client = new OpenAI(clientOptions)
@@ -2146,7 +2149,9 @@ export class OpenAIClient extends AbstractClient {
                 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
             },
             channelProxy,
-            this.getOpenAIResponsePath()
+            this.getOpenAIResponsePath(),
+            undefined,
+            options[USAGE_REQUEST_SNAPSHOT]
         )
         if (sensitive) clientOptions.logLevel = 'off'
         const client = new OpenAI(clientOptions)

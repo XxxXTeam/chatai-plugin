@@ -59,6 +59,32 @@ test('getRecord 校验索引位置并分批查找 Redis 中的详情', async () 
     }
 })
 
+test('old empty codes are explained on detail read without rewriting historical records', async () => {
+    const records = ['empty', 'empty_response', '404 original provider message'].map((error, index) =>
+        JSON.stringify(makeRecord(index + 1, { error, success: false }))
+    )
+    const baseline = records.slice()
+    const fake = stubRedis(records)
+    try {
+        assert.equal((await usageStats.getRecord(1)).error, '旧记录标记为空响应；未保存上游错误详情')
+        assert.equal((await usageStats.getRecord(2)).error, '上游未返回正文（空响应）')
+        assert.equal((await usageStats.getRecord(3)).error, '404 original provider message')
+        assert.deepEqual(records, baseline)
+    } finally {
+        fake.restore()
+    }
+})
+
+test('legacy errors keep the original 500 character storage cap', async t => {
+    const longError = 'l'.repeat(500) + 'unreviewed tail'
+    const rows = []
+    t.mock.property(redisClient, 'isConnected', true)
+    t.mock.method(redisClient, 'lpush', async (_key, row) => rows.push(JSON.parse(row)))
+    for (const op of ['ltrim', 'hincrby', 'hset', 'expire']) t.mock.method(redisClient, op, async () => 1)
+    await usageStats.record({ ...makeRecord(1), success: false, error: longError })
+    assert.equal(rows[0].error, longError.slice(0, 500))
+})
+
 test('getRecord 在 Redis 成功完成查找后确认记录不在保留窗口', async () => {
     const fake = stubRedis([JSON.stringify(makeRecord(2))])
     const originalRecent = usageStats.recentStats

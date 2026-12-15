@@ -348,8 +348,10 @@ test('Gemini fallback waits for cancellation of the failed primary HTTP response
 })
 
 test('blocked Redis cannot time out a reply, hold the only slot or delay fallback; rows write in order', async t => {
+    // IDs must not overlap the synthetic memory input/model in this ordering test.
+    const requestId = index => `relay-9a0cc9-${index}`
     const f = setup(t, [mk(), mk({ id: 'backup', models: ['review-backup'] })], (_, index) => {
-        const headers = { 'x-request-id': `review-request-${index}` }
+        const headers = { 'x-request-id': requestId(index) }
         if (index === 1 || index === 4)
             return new Response(chat(index === 1 ? scope.model : 'review-backup').body, {
                 headers: { ...headers, 'Content-Type': 'application/json' }
@@ -365,11 +367,11 @@ test('blocked Redis cannot time out a reply, hold the only slot or delay fallbac
     t.mock.method(redisClient, 'lpush', async (list, value) => {
         const id = JSON.parse(value).request.requestId
         startedWrites.push(id)
-        if (id === 'review-request-1') {
+        if (id === requestId(1)) {
             started.resolve()
             await firstGate.promise
         }
-        if (id === 'review-request-2') await secondGate.promise
+        if (id === requestId(2)) await secondGate.promise
         return lpush(list, value)
     })
     const c = await client()
@@ -384,20 +386,20 @@ test('blocked Redis cannot time out a reply, hold the only slot or delay fallbac
             f.sent.map(({ body }) => body.model),
             [scope.model, scope.model, scope.model, 'review-backup']
         )
-        assert.deepEqual(startedWrites, ['review-request-1', 'review-request-2'])
+        assert.deepEqual(startedWrites, [requestId(1), requestId(2)])
         assert.equal(f.rows.length, 0)
         firstGate.resolve()
         await f.waitForRows(1)
-        assert.equal(f.rows[0].request.requestId, 'review-request-1')
+        assert.equal(f.rows[0].request.requestId, requestId(1))
         secondGate.resolve()
         await f.waitForRows(4)
         assert.deepEqual(
             f.rows.map(({ request, success }) => [request.requestId, request.attempt, success]),
             [
-                ['review-request-1', 1, true],
-                ['review-request-2', 1, false],
-                ['review-request-3', 2, false],
-                ['review-request-4', 3, true]
+                [requestId(1), 1, true],
+                [requestId(2), 1, false],
+                [requestId(3), 2, false],
+                [requestId(4), 3, true]
             ]
         )
         assert.equal(new Set(f.rows.slice(1).map(r => r.request.logicalRequestId)).size, 1)
@@ -577,7 +579,12 @@ test('only ordinary Responses requests can send explicit prompt cache retention'
     const cacheKey = 'synthetic-shared-chat-cache'
     const f = setup(
         t,
-        [mk({ apiInterface: 'responses', openaiResponses: { prompt_cache_retention: '24h', prompt_cache_key: cacheKey } })],
+        [
+            mk({
+                apiInterface: 'responses',
+                openaiResponses: { prompt_cache_retention: '24h', prompt_cache_key: cacheKey }
+            })
+        ],
         () => response()
     )
     const c = await client()
@@ -595,10 +602,9 @@ test('only ordinary Responses requests can send explicit prompt cache retention'
     await sendMemoryLlm(c, message, routed, scope)
     await f.waitForRows(2)
     const [{ body: normal }, { body: memory }, { body: normalRouted }, { body: memoryRouted }] = f.sent
-    assert.deepEqual([normal.prompt_cache_retention, normal.prompt_cache_key, normalRouted.prompt_cache_retention], [
-        '24h',
-        cacheKey,
-        '24h'
-    ])
+    assert.deepEqual(
+        [normal.prompt_cache_retention, normal.prompt_cache_key, normalRouted.prompt_cache_retention],
+        ['24h', cacheKey, '24h']
+    )
     assert.deepEqual([memory.prompt_cache_retention, memoryRouted.prompt_cache_retention], [undefined, undefined])
 })
