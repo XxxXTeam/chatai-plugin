@@ -720,6 +720,9 @@ export async function delegateRequest(params) {
         }
         let retryCount = 0
         let emptyRetryCount = 0
+        // HTTP 400/403 可能只是当前上游不兼容/无权限；每条渠道+Key 独立有限原地预算。
+        // 不占整个模型的旧预算，避免最后切到的路由没有真正发送就退出。
+        const httpRouteRetries = new Map()
 
         // 确定起始渠道：主模型用调用方选定渠道，备选模型按模型选渠
         // lockChannel 场景只允许使用锁定渠道，缺失时直接失败（不自动选渠）
@@ -1264,8 +1267,30 @@ export async function delegateRequest(params) {
                     break
                 }
 
-                // 可重试类别：先切 Key 再切渠道
-                const shouldTrySwitch = expectRetryable(errorType)
+                // 仅对 HTTP 400/403 改选路策略，保留瞬态错误与空响应的原有切换顺序。
+                const httpStatus = Number(error.status ?? error.statusCode ?? error.response?.status)
+                const retryHttpRoute = httpStatus === 400 || httpStatus === 403
+                if (retryHttpRoute) {
+                    const routeId = JSON.stringify([currentChannel.id, currentKeyIndex])
+                    const attempt = httpRouteRetries.get(routeId) || 0
+                    if (attempt < retryBudget) {
+                        httpRouteRetries.set(routeId, attempt + 1)
+                        totalRetryCount++
+                        retryStats.errors.push({
+                            model,
+                            channel: currentChannel.name,
+                            errorType,
+                            errorMessage: errorMsg,
+                            attempt: attempt + 1
+                        })
+                        await waitBackoff(attempt + 1, currentChannel)
+                        traceRetry(attempt + 1, errorType)
+                        continue
+                    }
+                }
+
+                // 可重试类别沿用先切 Key 再切渠道；400/403 在原地预算耗尽后也允许换路。
+                const shouldTrySwitch = retryHttpRoute || expectRetryable(errorType)
                 if (shouldTrySwitch) {
                     const rotatedKey = await tryRotateKey(currentChannel, currentKeyIndex, errorType)
                     if (rotatedKey) {
@@ -1282,6 +1307,9 @@ export async function delegateRequest(params) {
                         continue
                     }
                 }
+
+                // HTTP 路由预算已耗尽且无下一路由，交给外层判断同模型耗尽/备用模型。
+                if (retryHttpRoute) break
 
                 // 无可切换：原地退避重试
                 retryCount++
