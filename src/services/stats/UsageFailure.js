@@ -1,7 +1,6 @@
 import { normalizeProviderRequestId } from '../../core/adapters/providerAttempt.js'
 
 // Usage details are visible to panel administrators, not part of the retry chain or diagnostic logs.
-const MAX_DETAIL = 2000
 // Bound parsed values, while allowing hundreds of tools with nested JSON schemas.
 const MAX_REQUEST_VALUES = 64 * 1024
 // Limit native substring searches for each untrusted diagnostic, not just parsed JSON size.
@@ -21,8 +20,6 @@ const TOKEN = /[\p{L}\p{N}_]+/gu
 const SHORT_DISTINCTIVE = /^(?=.{3,7}$)(?=.*[0-9_])[a-z0-9_]+$/
 const SHORT_FRAGMENT_TOKEN = /[a-zA-Z0-9]+|\p{Script=Han}+/gu
 const HAN = /^\p{Script=Han}+$/u
-const PUBLIC_MODEL = /^[a-z0-9][\w.:@+-]{0,127}(?:\/[a-z0-9][\w.:@+-]{0,127})*$/i
-const MODEL_CATALOG = /^"[a-z0-9][\w.:/@+-]{0,159}"(?:, "[a-z0-9][\w.:/@+-]{0,159}")*$/i
 const PUBLIC_HEADER =
     /^(?:accept(?:-language|-encoding)?|content-(?:type|length)|user-agent|host|connection|transfer-encoding|anthropic-version|x-goog-api-client|x-stainless-.+)$/i
 
@@ -65,10 +62,7 @@ function credentialValues(wireHeaders, { channel, client, options }) {
             }
         }
     }
-    let headerBudget = 16 * 1024
     for (const [name, value] of wireHeaders) {
-        headerBudget -= name.length + value.length + 1
-        if (headerBudget < 0) return null
         if (!PUBLIC_HEADER.test(name)) addHeader(name, value, true)
     }
     for (let set of headers) {
@@ -113,8 +107,6 @@ function redact(value, credentials) {
         }
     }
     return value
-        .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, `Bearer ${REDACTED}`)
-        .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/gi, REDACTED)
 }
 
 export function inspectUsageRequest(snapshot, context = {}) {
@@ -192,37 +184,7 @@ export function inspectUsageRequest(snapshot, context = {}) {
             return false
         }
         return {
-            message: (text, status) => {
-                // Reject malformed text instead of deleting controls and joining credential fragments.
-                if (/[\u0000-\u001f\u007f]/.test(text) || redact(text, credentials) !== text) return OMITTED
-                const normalizedText = normalizeEcho(text)
-                if (credentials.some(value => normalizedText.includes(normalizeEcho(value) || value))) return OMITTED
-                const routeMatches = model =>
-                    model &&
-                    PUBLIC_MODEL.test(model) &&
-                    publicModel &&
-                    (model === publicModel || model === publicModel.slice(publicModel.lastIndexOf('/') + 1))
-
-                // Free-form text cannot be verified by substring matching. Retain only complete
-                // routing diagnostics, bound to the requested public model, never appended prose.
-                if (status === 503) {
-                    const noAccount = /^模型 (\S+) 无可用账号（全部冷却或额度耗尽），请检查账号状态$/.exec(text)
-                    if (routeMatches(noAccount?.[1])) return text
-                    const noChannel = /^分组 ([\w.-]{1,80}) 下模型 (\S+) 无可用渠道（distributor）$/.exec(text)
-                    if (routeMatches(noChannel?.[2]) && !echoes(noChannel[1])) return text
-                }
-                if (status === 404) {
-                    const catalog = /^分组内没有账号支持模型 "([^"\s]+)"（当前可用：(.+)）$/.exec(text)
-                    if (
-                        routeMatches(catalog?.[1]) &&
-                        MODEL_CATALOG.test(catalog[2]) &&
-                        catalog[2].split(', ').every(label => PUBLIC_MODEL.test(label.slice(1, -1))) &&
-                        !echoes(catalog[2])
-                    )
-                        return text
-                }
-                return text ? OMITTED : ''
-            },
+            message: text => redact(text, credentials),
             requestId(id) {
                 try {
                     return normalizeProviderRequestId(id) && redact(id, credentials) === id && !echoes(id) ? id : null
@@ -238,42 +200,38 @@ export function inspectUsageRequest(snapshot, context = {}) {
 
 export function formatUsageProviderError(error, { snapshot, inspection, ...context } = {}) {
     try {
-        const body = error?.error?.error || error?.error || error?.response?.data?.error
+        const body = error?.error?.error || error?.error || error?.response?.data?.error || error?.response?.data
         const rawStatus = error?.status ?? error?.response?.status ?? body?.status ?? snapshot?.status
         const code = typeof rawStatus === 'string' && /^[45]\d\d$/.test(rawStatus) ? Number(rawStatus) : rawStatus
         const status = Number.isInteger(code) && code >= 400 && code <= 599 ? code : null
-        let message = (typeof body?.message === 'string' ? body.message : typeof body === 'string' ? body : '').trim()
-        const statusOnly = status ? `HTTP ${status}（上游未提供错误正文）` : null
+        const message =
+            typeof body?.message === 'string'
+                ? body.message
+                : typeof body === 'string'
+                  ? body
+                  : typeof error?.message === 'string'
+                    ? error.message
+                    : ''
         if (!message && !status) return null
+        // Credential collection does not depend on a complete/parseable request body.
+        const credentials = credentialValues(new Headers(snapshot?.headers ?? snapshot?.request?.headers), context)
+        const safeMessage = redact(message, credentials)
         const guard = inspection === undefined ? inspectUsageRequest(snapshot, context) : inspection
-        if (!guard) return status && message ? `HTTP ${status}（未保留上游错误正文）` : statusOnly || OMITTED
-
-        const bodyId = message.length <= 8192 && message.match(/\(request id:\s*([^()\r\n]{1,300})\)\s*$/i)
-        if (bodyId) message = message.slice(0, bodyId.index).trimEnd()
-        const rawBodyId = bodyId?.[1]?.trim()
-        const safeMessage = message.length <= 8192 ? guard.message(message, status) : OMITTED
-        // Do not derive an ID from arbitrary upstream prose; a recognized routing diagnostic can
-        // carry an ID in its standard suffix. Otherwise trust only checked transport headers.
-        const bodyRequestId = safeMessage && safeMessage !== OMITTED ? guard.requestId(rawBodyId) : null
+        const requestId = id =>
+            normalizeProviderRequestId(id) && redact(id, credentials) === id && (!guard || guard.requestId(id))
         const headerRequestId = [
-            ...new Set([
-                snapshot?.requestId,
-                ...['x-request-id', 'request-id', 'x-goog-request-id', 'new-api-request-id', 'x-oneapi-request-id'].map(
-                    header => error?.headers?.get?.(header)
-                )
-            ])
-        ].find(id => id && guard.requestId(id))
-        message = safeMessage
-        let detail = message
-        if (status && !new RegExp(`^(?:HTTP )?${status}(?:\\s|:|$)`, 'i').test(message)) {
-            detail = message ? `${status} ${message}` : statusOnly
+            snapshot?.requestId,
+            ...['x-request-id', 'request-id', 'x-goog-request-id', 'new-api-request-id', 'x-oneapi-request-id'].map(
+                header => error?.headers?.get?.(header)
+            )
+        ].find(id => id && requestId(id))
+        // Keep provider prose, whitespace and embedded IDs verbatim; add only missing transport metadata.
+        let detail = safeMessage
+        if (status && !new RegExp(`\\b${status}\\b`).test(safeMessage)) {
+            detail = safeMessage ? `${status} ${safeMessage}` : `HTTP ${status}（上游未提供错误正文）`
         }
-        // Keep distinct safe IDs even if the provider message must be clipped.
-        const tail = [...new Set([bodyRequestId, headerRequestId].filter(Boolean))]
-            .map(id => ` (request id: ${id})`)
-            .join('')
-        const max = MAX_DETAIL - tail.length
-        return (detail.length > max ? detail.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : detail) + tail
+        if (headerRequestId && !detail.includes(headerRequestId)) detail += ` (request id: ${headerRequestId})`
+        return detail
     } catch {
         // A diagnostic must never change request settlement or retry behavior.
         return OMITTED

@@ -432,7 +432,7 @@ class UsageStats {
             success: isSuccess,
             error:
                 !isSuccess && typeof record.usageError === 'string' && record.usageError
-                    ? record.usageError.slice(0, 2048)
+                    ? record.usageError
                     : record.error
                       ? String(record.error).slice(0, 500)
                       : null,

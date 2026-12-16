@@ -20,6 +20,7 @@ export function observeProviderFetch(fetchFn, attempt, describe = describeJsonRe
         // Continuations reuse the hook; a failed fetch must not inherit the previous response's ID.
         if (snapshot) {
             const body = init?.body
+            snapshot.headers = headers
             snapshot.request = typeof body === 'string' && body.length <= MAX_USAGE_BODY ? { body, headers } : null
             snapshot.status = snapshot.requestId = null
         }

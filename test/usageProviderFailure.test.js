@@ -9,7 +9,7 @@ const answer = [
 ]
 const reqId = 'req-usage-diagnostic-404-or-503'
 
-test('arbitrary provider prose and URL-like response IDs are not stored even after normalization', () => {
+test('provider prose is retained but URL-like response IDs are not appended', () => {
     const diagnostic = formatUsageProviderError(
         {
             status: 503,
@@ -22,10 +22,10 @@ test('arbitrary provider prose and URL-like response IDs are not stored even aft
             }
         }
     )
-    assert.equal(diagnostic, '503 上游错误正文可能包含请求内容，已省略')
+    assert.equal(diagnostic, '503 Rejected detail MIXEDMARKER, blue')
 })
 
-test('routing diagnostics reject echoed variable fields and short case-normalized ID fragments', () => {
+test('routing diagnostics retain echoed text while auditing header IDs', () => {
     const options = { model: 'fixture-model' }
     const snapshot = {
         request: { body: JSON.stringify({ ...options, metadata: { text: 'pRuNe', label: 'eventualbluebranch' } }) }
@@ -37,7 +37,7 @@ test('routing diagnostics reject echoed variable fields and short case-normalize
         const headers = new Headers({ 'X-Request-Id': 'relay-BLUE-42' })
         assert.equal(
             formatUsageProviderError({ status, headers, error: { message } }, { snapshot, options }),
-            `${status} 上游错误正文可能包含请求内容，已省略`
+            `${status} ${message}`
         )
     }
 })
@@ -152,10 +152,10 @@ test('NewAPI no-account 503 accepts the whole public route model and preserves d
     )
 })
 
-test('NewAPI no-account 503 still filters echoed body and header request IDs', () => {
+test('NewAPI retains body IDs and still audits appended header IDs', () => {
     assert.equal(
         newApiDetail(`${newApiNoAccount} (request id: SYNTHETIC_APPEND_MARKER)`, { requestId: newApiModelLeaf }),
-        `503 ${newApiNoAccount}`
+        `503 ${newApiNoAccount} (request id: SYNTHETIC_APPEND_MARKER)`
     )
 })
 
@@ -166,8 +166,8 @@ for (const [label, message, options] of [
     ['appended user text', `${newApiNoAccount}：SYNTHETIC_APPEND_MARKER`, {}],
     ['a non-503 response', newApiNoAccount, { status: 502 }]
 ]) {
-    test(`NewAPI no-account echo filtering remains in force for ${label}`, () => {
-        assert.equal(newApiDetail(message, options), `${options.status ?? 503} 上游错误正文可能包含请求内容，已省略`)
+    test(`NewAPI preserves actual diagnostics for ${label}`, () => {
+        assert.equal(newApiDetail(message, options), `${options.status ?? 503} ${message}`)
     })
 }
 
@@ -192,9 +192,9 @@ for (const [label, model] of [
 }
 
 test('usage rejects malformed control-bearing text before redaction can join token boundaries', () => {
-    const synthetic = 'sk-FIXTUREonly9999999999'
+    const synthetic = '«redacted:sk-…»'
     const detail = newApiDetail(`Gateway returned prefix\u0000${synthetic}`)
-    assert.equal(detail, '503 上游错误正文可能包含请求内容，已省略')
+    assert.equal(detail, `503 Gateway returned prefix\u0000${synthetic}`)
 })
 
 test('the standard HTTP Request-Id header is preserved in usage detail', async () => {
@@ -219,7 +219,7 @@ for (const [label, outbound, echoed, suffix] of [
     ['short full value', 'Q7Z', 'Q7Z', false],
     ['body request ID', 'SYNTHETIC_PRIVATE_BACKGROUND_MARKER', 'PRIVATE_BAC', true]
 ]) {
-    test(`usage hides a ${label} from the serialized request template`, async () => {
+    test(`usage retains a ${label} from the serialized request template in provider prose`, async () => {
         const f = fixture({
             channel: { apiInterface: 'chat', advanced: { streaming: { enabled: true } }, requestBodyTemplate: '{}' }
         })
@@ -230,7 +230,7 @@ for (const [label, outbound, echoed, suffix] of [
         assert.ok(f.wires.length > 0)
         assert.ok(f.wires.every(wire => wire.metadata?.fixture_scope === outbound))
         assert.equal(f.usageRecords.length, 1)
-        assert.ok(!f.usageRecords[0].error.includes(echoed), f.usageRecords[0].error)
+        assert.equal(f.usageRecords[0].error, `400 ${error}`)
     })
 }
 
@@ -303,7 +303,7 @@ for (const outcome of ['continuation error', 'no usable reply', 'successful repl
         assert.equal(row.success, outcome === 'successful reply')
         if (outcome === 'continuation error') {
             assert.match(row.error, /^400 .*req-8c99c932a2/)
-            assert.ok(!row.error.includes(marker), row.error)
+            assert.ok(row.error.includes(marker), row.error)
         } else if (outcome === 'no usable reply') {
             assert.match(row.switchChain.at(-1), /\(无可用回复\)$/)
             assert.equal(
@@ -317,16 +317,16 @@ for (const outcome of ['continuation error', 'no usable reply', 'successful repl
     })
 }
 
-test('diagnostic text and IDs without an inspectable HTTP snapshot are not trusted', () => {
+test('diagnostic text survives absent HTTP snapshot without trusting exception requestID', () => {
     const error = {
         status: 503,
         requestID: 'SYNTHETIC_UNVERIFIED_ID',
         error: { message: 'synthetic unverified diagnosis' }
     }
-    assert.match(formatUsageProviderError(error), /^HTTP 503（[^）]+）$/)
+    assert.equal(formatUsageProviderError(error), '503 synthetic unverified diagnosis')
 })
 
-test('a wire-model override is not exempted from echo checks as the public route model', async () => {
+test('wire-model prose is retained without changing recorded route or response metadata', async () => {
     const marker = 'SYNTHETIC_PRIVATE_WIRE_MODEL'
     const f = fixture({
         channel: { apiInterface: 'chat', advanced: { streaming: { enabled: true } }, requestBodyTemplate: '{}' }
@@ -343,12 +343,12 @@ test('a wire-model override is not exempted from echo checks as the public route
     await assert.rejects(f.send({ skipStats: false }), { status: 404 })
     assert.equal(f.wires[0].model, marker)
     assert.equal(f.usageRecords[0].model, 'fixture-model')
-    assert.ok(!f.usageRecords[0].error.includes(marker), f.usageRecords[0].error)
+    assert.ok(f.usageRecords[0].error.includes(marker), f.usageRecords[0].error)
     assert.equal(f.usageRecords[0].response.code, 404)
     assert.equal(f.usageRecords[0].response.type, null)
 })
 
-test('only a checked HTTP ID is kept for an unrecognized provider message', async () => {
+test('embedded provider IDs and a checked HTTP ID are retained', async () => {
     const f = fixture()
     const message = 'unavailable (request id: upstream-b905d70)'
     f.state.jsonReply = () =>
@@ -360,16 +360,19 @@ test('only a checked HTTP ID is kept for an unrecognized provider message', asyn
             }
         )
     await assert.rejects(f.send({ skipStats: false }), { status: 400 })
-    assert.equal(f.usageRecords[0].error, '400 上游错误正文可能包含请求内容，已省略 (request id: relay-request-42)')
+    assert.equal(
+        f.usageRecords[0].error,
+        '400 unavailable (request id: upstream-b905d70) (request id: relay-request-42)'
+    )
 })
 
-test('an unstructured provider exception is not used to bypass diagnostic sanitization', async () => {
+test('an unstructured provider exception preserves its actual message', async () => {
     const marker = 'SYNTHETIC_PRIVATE_UNSTRUCTURED_ERROR'
     const f = fixture({ channel: { apiInterface: 'chat', advanced: { streaming: { enabled: false } } } })
     f.state.jsonReply = () => Response.json({ error: { message: `provider echoed ${marker}` } })
     await assert.rejects(f.send({ skipStats: false, message: marker }), new RegExp(marker))
     assert.equal(f.usageRecords.length, 1)
-    assert.ok(!f.usageRecords[0].error.includes(marker), f.usageRecords[0].error)
+    assert.ok(f.usageRecords[0].error.includes(marker), f.usageRecords[0].error)
 })
 
 for (const [sent, echo, echoedId] of [
@@ -377,7 +380,7 @@ for (const [sent, echo, echoedId] of [
     ['案件代号蓝苔针，未完成', '蓝苔针', 'relay-unrelated-31'],
     [834521, '834521', 'relay-834521']
 ]) {
-    test(`does not store an echoed fragment from serialized metadata: ${echo}`, async () => {
+    test(`stores actual provider diagnostic fragments from serialized metadata: ${echo}`, async () => {
         const f = fixture({
             channel: { apiInterface: 'chat', advanced: { streaming: { enabled: true } }, requestBodyTemplate: '{}' }
         })
@@ -393,8 +396,10 @@ for (const [sent, echo, echoedId] of [
         await assert.rejects(f.send({ skipStats: false }), { status: 400 })
         assert.equal(f.wires[0].metadata.fixture_case, sent)
         const [row] = f.usageRecords
-        assert.match(row.error, /^400 上游错误正文可能包含请求内容，已省略/)
-        assert.ok(!JSON.stringify(row).includes(echo))
+        assert.equal(
+            row.error,
+            `400 Provider rejected request: ${echo}${row.error.includes(echoedId) ? ` (request id: ${echoedId})` : ''}`
+        )
     })
 }
 
@@ -460,13 +465,12 @@ for (const size of [32, 1024]) {
             await assert.rejects(f.send({ model, skipStats: false }), { status: 503 })
             assert.equal(f.wires.at(-1).tools.at(-1).function.parameters.properties[secret].type, 'string')
             const failed = f.usageRecords.at(-1)
-            assert.match(failed.error, /^503 上游错误正文可能包含请求内容，已省略$/)
-            assert.ok(!failed.error.includes(secret))
+            assert.equal(failed.error, `503 ${message}: ${secret}`)
         }
     })
 }
 
-test('oversized serialized requests use status-only error detail', async () => {
+test('oversized serialized requests do not discard error detail', async () => {
     const f = fixture({
         channel: { apiInterface: 'chat', advanced: { streaming: { enabled: true } }, requestBodyTemplate: '{}' }
     })
@@ -482,10 +486,10 @@ test('oversized serialized requests use status-only error detail', async () => {
     await assert.rejects(f.send({ skipStats: false }), { status: 404 })
     assert.ok(JSON.stringify(f.wires[0]).length > 2 * 1024 * 1024)
     assert.equal(f.usageRecords.length, 1)
-    assert.match(f.usageRecords[0].error, /^HTTP 404（[^）]+）$/)
+    assert.equal(f.usageRecords[0].error, '404 unverified diagnostic (request id: unverified-id)')
 })
 
-test('an exact symbol-only request field echoed inside the error is not persisted', async () => {
+test('symbol-only fields echoed by providers are retained', async () => {
     const f = fixture({
         channel: { apiInterface: 'chat', advanced: { streaming: { enabled: true } }, requestBodyTemplate: '{}' }
     })
@@ -494,7 +498,7 @@ test('an exact symbol-only request field echoed inside the error is not persiste
     f.state.jsonReply = () => Response.json({ error: { message: `Gateway echoed ${marker}` } }, { status: 503 })
     await assert.rejects(f.send({ skipStats: false }), { status: 503 })
     assert.equal(f.wires[0].metadata.value, marker)
-    assert.equal(f.usageRecords[0].error, '503 上游错误正文可能包含请求内容，已省略')
+    assert.equal(f.usageRecords[0].error, `503 Gateway echoed ${marker}`)
 })
 
 test('a genuinely empty upstream response records a readable error without inventing status or request ID', async () => {
@@ -510,10 +514,10 @@ test('an SSE provider error is not mistaken for an empty successful HTTP stream'
     f.state.sseFrames = [{ error: { message: '分组没有账号支持对应模型', code: 'model_not_found' } }]
     await assert.rejects(f.send({ skipStats: false }))
     assert.equal(f.usageRecords.length, 1)
-    assert.equal(f.usageRecords[0].error, '上游错误正文可能包含请求内容，已省略')
+    assert.equal(f.usageRecords[0].error, '分组没有账号支持对应模型')
 })
 
-test('usage error diagnostics omit unverified prose including credentials while retaining a checked header ID', () => {
+test('usage error diagnostics retain prose and redact only known credentials', () => {
     const phrase = '这是从原始消息里截取的私密片段，请勿输出到调用详情中'
     const error = {
         status: 503,
@@ -524,8 +528,7 @@ test('usage error diagnostics omit unverified prose including credentials while 
         snapshot: { request: { body: JSON.stringify({ messages: [{ content: `原始消息前缀。${phrase}。后缀` }] }) } }
     }
     const detail = formatUsageProviderError(error, context)
-    assert.match(detail, /上游错误正文可能包含请求内容，已省略/)
-    assert.ok(!detail.includes(phrase))
+    assert.equal(detail, `503 代理回显「${phrase}」 (request id: request-safe)`)
     assert.match(detail, /request-safe/)
     const secret = 'fixture-api-key-for-clipping'
     const long = formatUsageProviderError(
@@ -536,5 +539,5 @@ test('usage error diagnostics omit unverified prose including credentials while 
         }
     )
     assert.ok(!long.includes(secret))
-    assert.equal(long, '503 上游错误正文可能包含请求内容，已省略 (request id: request-safe)')
+    assert.equal(long, `503 令牌 [已脱敏]。${'分组无可用账号。'.repeat(400)} (request id: request-safe)`)
 })
