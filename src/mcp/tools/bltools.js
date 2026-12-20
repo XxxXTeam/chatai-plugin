@@ -1092,6 +1092,14 @@ export const bltoolsTools = [
                     }
                 }
 
+                const selectedKeyInfo = channelManager.getChannelKey(selectedChannel)
+                if (!selectedKeyInfo?.key) {
+                    return {
+                        error: `渠道 ${selectedChannel.name || selectedChannel.id} 暂无可用 API Key`,
+                        hint: '请等待 Key 冷却结束或检查渠道 Key 配置'
+                    }
+                }
+
                 // 处理视频URL - 如果需要可以下载并上传
                 let publicVideoUrl = videoUrl
                 if (!videoUrl.endsWith('.mp4') && videoUrl.includes('qq.com')) {
@@ -1117,13 +1125,12 @@ export const bltoolsTools = [
                         const blob = new Blob([buffer], { type: 'video/mp4' })
                         formData.append('file', blob, `video_${Date.now()}.mp4`)
 
-                        const keyInfo = channelManager.getChannelKey(selectedChannel)
                         const { buffer: uploadBuffer } = await fetchWithLimit(
                             'https://www.bigmodel.cn/api/biz/file/uploadTemporaryImage',
                             {
                                 method: 'POST',
                                 body: formData,
-                                headers: { authorization: `Bearer ${keyInfo.key}` }
+                                headers: { authorization: `Bearer ${selectedKeyInfo.key}` }
                             },
                             {
                                 timeoutMs: MEDIA_UPLOAD_TIMEOUT_MS,
@@ -1143,7 +1150,7 @@ export const bltoolsTools = [
                 // 创建LLM客户端并发送请求（统一委托调度）
                 const client = await LlmService.createClient({
                     model: selectedModel,
-                    apiKey: channelManager.getChannelKey(selectedChannel).key,
+                    apiKey: selectedKeyInfo.key,
                     baseUrl: selectedChannel.baseUrl,
                     enableTools: false,
                     event: e,

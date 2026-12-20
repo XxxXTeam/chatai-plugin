@@ -217,10 +217,34 @@ export class Config {
                     gemini: 'gemini-2.5-flash',
                     claude: 'claude-3-5-haiku-20241022'
                 },
+                /*
+                 * 多 Key 故障转移的临时熔断参数（可配置；非法值回退默认值）
+                 * failureThreshold: 连续失败达到该次数后进入冷却
+                 * initialCooldownMs/maxCooldownMs: 初始冷却与指数递增后的最长冷却（毫秒）
+                 * probeTimeoutMs: 恢复试用名额的超时释放时间（毫秒）
+                 * maxConcurrentProbes: 冷却到期后允许同时进行的恢复试用请求数
+                 * quotaCooldownMs: 额度耗尽且上游未给出明确重置时间时的默认冷却（毫秒）
+                 */
+                keyCircuitBreaker: {
+                    failureThreshold: 3,
+                    initialCooldownMs: 60000,
+                    maxCooldownMs: 1800000,
+                    probeTimeoutMs: 60000,
+                    maxConcurrentProbes: 1,
+                    quotaCooldownMs: 3600000
+                },
                 // 旧配置兼容
                 chatModel: '',
                 codeModel: '',
                 translationModel: ''
+            },
+            /*
+             * 多 Key 故障转移主人通知（独立开关，默认开启）
+             * 仅在原主 Key 达到故障阈值退出正常候选且实际改用备用 Key 时私聊主人/管理员；
+             * 不向普通群聊广播，不发送 Key 值或聊天正文。
+             */
+            keyFailoverNotify: {
+                enabled: true
             },
             bym: {
                 enable: false,

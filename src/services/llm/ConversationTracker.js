@@ -209,11 +209,17 @@ class ConversationTrackerService {
                 return false
             }
 
+            const trackingKeyInfo = channelManager.getChannelKey(channel)
+            if (!trackingKeyInfo?.key) {
+                logger.warn('[ConversationTracker] 渠道暂无可用 API Key，跳过判定')
+                return false
+            }
+
             const client = await LlmService.createClient({
                 enableTools: false,
                 adapterType: channel.adapterType,
                 baseUrl: channel.baseUrl,
-                apiKey: channelManager.getChannelKey(channel).key,
+                apiKey: trackingKeyInfo.key,
                 imageConfig: channel.imageConfig || {}
             })
 
@@ -393,11 +399,17 @@ ${recentHistory || '(无)'}
                 return this.fallbackToSingleJudgment(batch)
             }
 
+            const batchKeyInfo = channelManager.getChannelKey(channel)
+            if (!batchKeyInfo?.key) {
+                logger.warn('[ConversationTracker] 渠道暂无可用 API Key，回退单条判定')
+                return this.fallbackToSingleJudgment(batch)
+            }
+
             const client = await LlmService.createClient({
                 enableTools: false,
                 adapterType: channel.adapterType,
                 baseUrl: channel.baseUrl,
-                apiKey: channelManager.getChannelKey(channel).key,
+                apiKey: batchKeyInfo.key,
                 imageConfig: channel.imageConfig || {}
             })
 

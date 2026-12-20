@@ -10,11 +10,25 @@ const REASONS = new Set([
     'unknown',
     'model-mismatch',
     'no-channel',
+    'no-usable-key',
     'content-filter',
-    'aborted'
+    'aborted',
+    'failover',
+    'probe',
+    'auto-failback',
+    'manual-switch'
 ])
 
-const reasonLabel = value => (value === 'timeout' ? '超时' : REASONS.has(value) ? value : 'unknown')
+const REASON_LABELS = {
+    timeout: '超时',
+    failover: '故障切换',
+    probe: '恢复试用',
+    'auto-failback': '自动回切',
+    'manual-switch': '手动切回',
+    'no-usable-key': '无可用 Key'
+}
+
+const reasonLabel = value => REASON_LABELS[value] || (REASONS.has(value) ? value : 'unknown')
 const label = (value, fallback) =>
     typeof value === 'string' && value ? value.replace(/[\r\n\u2028\u2029]/g, ' ') : fallback
 const count = value => (Number.isSafeInteger(value) && value >= 0 ? value : '?')
@@ -39,6 +53,24 @@ export function formatUsageSwitchChain(events) {
                     event.fromKey === event.toKey
                         ? `原 Key 重试: ${channel} ${keyLabel(event.toKey)} (${reasonLabel(event.reason)})`
                         : `Key切换: ${channel} ${keyLabel(event.fromKey)}->${keyLabel(event.toKey)} (${reasonLabel(event.reason)})`
+                )
+                break
+            case 'key-failover':
+                chain.push(
+                    `故障切换: ${channel} ${keyLabel(event.fromKey)}->${keyLabel(event.toKey)} (${reasonLabel(event.reason || 'failover')})`
+                )
+                break
+            case 'key-probe':
+                chain.push(`恢复试用: ${channel} ${keyLabel(event.key)} (${reasonLabel(event.reason || 'probe')})`)
+                break
+            case 'key-failback':
+                chain.push(
+                    `自动回切: ${channel} ${keyLabel(event.key)} (${reasonLabel(event.reason || 'auto-failback')})`
+                )
+                break
+            case 'key-manual-switch':
+                chain.push(
+                    `手动切回: ${channel} ${keyLabel(event.key)} (${reasonLabel(event.reason || 'manual-switch')})`
                 )
                 break
             case 'channel':

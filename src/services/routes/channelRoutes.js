@@ -43,6 +43,50 @@ function getAdapterClientClass(adapterType = 'openai') {
     }
 }
 
+/**
+ * 为渠道响应补充多 Key 运行状态（当前工作 Key / 主 Key / 冷却与恢复策略）。
+ * 只暴露展示字段，不额外暴露 Key 值以外的敏感信息。
+ * @param {Object} channel - 渠道对象
+ * @returns {Object} 附加 keyRuntime/workingKeyId/primaryKeyId/apiKeys 状态字段的渠道对象
+ */
+function attachKeyRuntime(channel) {
+    if (!channel || typeof channel !== 'object') return channel
+    if (typeof channelManager.getChannelKeyStatus !== 'function') return channel
+    const keyRuntime = channelManager.getChannelKeyStatus(channel)
+    if (!keyRuntime) return channel
+    const statusById = new Map((keyRuntime.keys || []).filter(item => item.id).map(item => [item.id, item]))
+    const apiKeys = Array.isArray(channel.apiKeys)
+        ? channel.apiKeys.map(key => {
+              if (!key || typeof key !== 'object') return key
+              const status = statusById.get(key.id)
+              return {
+                  ...key,
+                  ...(status
+                      ? {
+                            consecutiveFailures: status.consecutiveFailures,
+                            circuitState: status.circuitState,
+                            cooldownUntil: status.cooldownUntil,
+                            cooldownLevel: status.cooldownLevel,
+                            lastFailureAt: status.lastFailureAt,
+                            lastFailureType: status.lastFailureType,
+                            credentialInvalid: status.credentialInvalid,
+                            isWorking: status.isWorking,
+                            isPrimary: status.isPrimary
+                        }
+                      : { isWorking: false, isPrimary: false })
+              }
+          })
+        : channel.apiKeys
+    return {
+        ...channel,
+        apiKeys,
+        keyRecoveryPolicy: keyRuntime.policy.value,
+        workingKeyId: keyRuntime.workingKeyId,
+        primaryKeyId: keyRuntime.primaryKeyId,
+        keyRuntime
+    }
+}
+
 // GET /api/channels/list
 router.get('/list', async (req, res) => {
     try {
@@ -51,7 +95,7 @@ router.get('/list', async (req, res) => {
         await channelDisplayHealthStore.reconcileChannels(channels)
         const data = await Promise.all(
             channels.map(async channel => ({
-                ...channel,
+                ...attachKeyRuntime(channel),
                 displayHealth: await channelDisplayHealthStore.getDisplayHealth(channel)
             }))
         )
@@ -78,7 +122,7 @@ router.post('/', async (req, res) => {
     try {
         await channelManager.init()
         const channel = await channelManager.create(req.body)
-        res.status(201).json(ApiResponse.ok(channel))
+        res.status(201).json(ApiResponse.ok(attachKeyRuntime(channel)))
     } catch (error) {
         res.status(500).json(ApiResponse.fail(null, error.message))
     }
@@ -110,7 +154,7 @@ router.put('/:id', async (req, res) => {
             void channelDisplayHealthStore
                 .invalidate(channel.id, channel)
                 .catch(error => chatLogger.warn('[渠道展示状态] 使测试证据失效失败:', error.message))
-            res.json(ApiResponse.ok(channel))
+            res.json(ApiResponse.ok(attachKeyRuntime(channel)))
         } else {
             res.status(404).json(ApiResponse.fail(null, 'Channel not found'))
         }
@@ -138,12 +182,60 @@ router.delete('/:id', async (req, res) => {
 })
 
 // GET /api/channels/:id
+// POST /api/channels/:id/keys/:keyId/reset - 重置单个 Key 的临时冷却/连续失败
+router.post('/:id/keys/:keyId/reset', async (req, res) => {
+    try {
+        await channelManager.init()
+        const channel = channelManager.get(req.params.id)
+        if (!channel) {
+            return res.status(404).json(ApiResponse.fail(null, 'Channel not found'))
+        }
+        const clearCredential = req.body?.clearCredential === true
+        const status = channelManager.resetChannelKey(req.params.id, req.params.keyId, { clearCredential })
+        if (!status) {
+            return res.status(404).json(ApiResponse.fail(null, 'Key not found'))
+        }
+        try {
+            channelManager.persistRuntimeKeyState()
+        } catch (persistError) {
+            chatLogger.debug('[渠道] 持久化 Key 重置状态失败:', persistError.message)
+        }
+        res.json(ApiResponse.ok(status))
+    } catch (error) {
+        res.status(500).json(ApiResponse.fail(null, error.message))
+    }
+})
+
+// POST /api/channels/:id/keys/:keyId/switch - 手动切回指定 Key（进入受控恢复试用）
+router.post('/:id/keys/:keyId/switch', async (req, res) => {
+    try {
+        await channelManager.init()
+        const channel = channelManager.get(req.params.id)
+        if (!channel) {
+            return res.status(404).json(ApiResponse.fail(null, 'Channel not found'))
+        }
+        const result = channelManager.switchChannelKey(req.params.id, req.params.keyId)
+        if (!result.ok) {
+            const statusCode = result.error === 'channel-not-found' || result.error === 'key-not-found' ? 404 : 400
+            return res.status(statusCode).json(ApiResponse.fail(null, result.message || '切换 Key 失败'))
+        }
+        try {
+            channelManager.persistRuntimeKeyState()
+        } catch (persistError) {
+            chatLogger.debug('[渠道] 持久化 Key 切回状态失败:', persistError.message)
+        }
+        res.json(ApiResponse.ok(result.status))
+    } catch (error) {
+        res.status(500).json(ApiResponse.fail(null, error.message))
+    }
+})
+
 router.get('/:id', async (req, res) => {
     try {
         await channelManager.init()
         const channel = channelManager.get(req.params.id)
         if (channel) {
-            res.json(ApiResponse.ok(channel))
+            res.json(ApiResponse.ok(attachKeyRuntime(channel)))
         } else {
             res.status(404).json(ApiResponse.fail(null, 'Channel not found'))
         }

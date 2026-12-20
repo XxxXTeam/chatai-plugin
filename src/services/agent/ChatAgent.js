@@ -1422,6 +1422,9 @@ chat 组仅限纯问候闲聊（你好/谢谢/再见等）；凡涉及数据获�
              */
             clientOptions.nativeSearchChannel = channel
             const keyInfo = channelManager.getChannelKey(channel)
+            if (!keyInfo?.key) {
+                throw new Error(`渠道 ${channel.name} 暂无可用 API Key`)
+            }
             clientOptions.apiKey = keyInfo.key
             clientOptions.keyIndex = keyInfo.keyIndex
             clientOptions.channelName = channel.name
@@ -1624,6 +1627,11 @@ chat 组仅限纯问候闲聊（你好/谢谢/再见等）；凡涉及数据获�
                 formattedSwitchChain = switchChain.map(s => {
                     if (s.type === 'init') return `初始: ${s.channel}`
                     if (s.type === 'key') return `Key切换: ${s.channel} #${s.fromKey}->#${s.toKey} (${s.reason})`
+                    if (s.type === 'key-failover')
+                        return `故障切换: ${s.channel} #${s.fromKey}->#${s.toKey} (${s.reason})`
+                    if (s.type === 'key-probe') return `恢复试用: ${s.channel} #${s.key} (${s.reason})`
+                    if (s.type === 'key-failback') return `自动回切: ${s.channel} #${s.key} (${s.reason})`
+                    if (s.type === 'key-manual-switch') return `手动切回: ${s.channel} #${s.key} (${s.reason})`
                     if (s.type === 'channel') return `渠道切换: ${s.from}->${s.to} (${s.reason})`
                     if (s.type === 'retry') return `重试: ${s.channel} #${s.attempt} (${s.reason})`
                     if (s.type === 'fallback') return `备选模型: ${s.model} @ ${s.channel} (${s.reason})`

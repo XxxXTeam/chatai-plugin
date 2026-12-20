@@ -89,6 +89,9 @@ export class LlmService {
             }
 
             const keyInfo = channelManager.getChannelKey(channel)
+            if (!keyInfo.key) {
+                throw new Error('所有 API Key 暂不可用，请稍后重试或检查渠道配置')
+            }
             apiKey = keyInfo.key
             // 使用getCurrentBaseUrl确保获取最优的baseUrl
             baseUrl = channelManager.getCurrentBaseUrl(channel.id) || channel.baseUrl
@@ -295,19 +298,20 @@ export class LlmService {
 
         // 优先查找包含 embedding 模型的渠道，然后是默认模型
         const channels = channelManager.getAll()
-        let channel = channels.find(c => c.enabled !== false && c.models?.includes(embeddingModel))
+        const hasUsableKey = ch => ch.enabled !== false && Boolean(channelManager.peekUsableChannelKey(ch))
+        let channel = channels.find(c => hasUsableKey(c) && c.models?.includes(embeddingModel))
 
         if (!channel) {
-            channel = channels.find(c => c.enabled !== false && c.models?.includes(defaultModel))
+            channel = channels.find(c => hasUsableKey(c) && c.models?.includes(defaultModel))
         }
 
         // 回退：使用第一个可用的启用渠道
         if (!channel) {
-            channel = channels.find(c => c.enabled !== false && c.apiKey)
+            channel = channels.find(c => hasUsableKey(c))
         }
 
         if (!channel) {
-            throw new Error('未找到可用的 API 渠道配置，请先配置渠道')
+            throw new Error('未找到可用的 API 渠道配置（所有 API Key 暂不可用）')
         }
 
         // 根据渠道适配器类型返回正确的客户端
@@ -316,6 +320,9 @@ export class LlmService {
             adapterType === 'gemini' ? GeminiClient : adapterType === 'claude' ? ClaudeClient : OpenAIClient
 
         const keyInfo = channelManager.getChannelKey(channel)
+        if (!keyInfo.key) {
+            throw new Error('所有 API Key 暂不可用，请稍后重试或检查渠道配置')
+        }
 
         return new ClientClass({
             apiKey: keyInfo.key,
@@ -396,11 +403,25 @@ export class LlmService {
             throw new Error('未找到可用的 API 渠道配置')
         }
 
+        // 当前渠道所有 Key 暂不可用：尝试同模型或任意可用渠道（不隐式退回旧 channel.apiKey）
+        if (!channelManager.peekUsableChannelKey(channel)) {
+            const alternative =
+                channelManager.getAvailableChannels(targetModel)[0] ||
+                channelManager.getAll().find(c => channelManager.peekUsableChannelKey(c))
+            if (alternative && alternative.id !== channel.id) {
+                channel = alternative
+                bootstrapKey = undefined
+            }
+        }
+
         const adapterType = channel.adapterType || 'openai'
         const ClientClass =
             adapterType === 'gemini' ? GeminiClient : adapterType === 'claude' ? ClaudeClient : OpenAIClient
 
-        const keyInfo = bootstrapKey ? { key: bootstrapKey } : channelManager.getChannelKey(channel)
+        const keyInfo = bootstrapKey ? { key: bootstrapKey, keyIndex: -1 } : channelManager.getChannelKey(channel)
+        if (!keyInfo.key) {
+            throw new Error('所有 API Key 暂不可用，请稍后重试或检查渠道配置')
+        }
         logger.debug(
             `[LlmService] getChatClient 选择渠道: ${channel.name}, 模型: ${targetModel}, 适配器: ${adapterType}`
         )

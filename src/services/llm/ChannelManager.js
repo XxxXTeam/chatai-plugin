@@ -13,6 +13,7 @@ import { statsService } from '../stats/StatsService.js'
 import { normalizeAdvancedToolsConfig } from '../tools/ToolChoiceService.js'
 import { normalizeSystemPromptConfig } from './SystemPromptConfig.js'
 import { delegateRequest } from './LlmDelegator.js'
+import { errorNotifier } from '../ErrorNotifier.js'
 
 /**
  * @constant {Object} DEFAULT_BASE_URLS
@@ -217,6 +218,137 @@ export const ChannelStatus = {
     QUOTA_EXCEEDED: 'quota_exceeded'
 }
 
+/** 多 Key 故障转移的恢复策略 */
+export const KeyRecoveryPolicy = {
+    AUTO_FAILBACK: 'auto-failback', // 自动回切：冷却到期后在后续真实请求中受控试用高优先级 Key
+    KEEP_BACKUP: 'keep-backup' // 保持备用：当前工作 Key 正常时持续使用，需手动切回
+}
+
+/** 多 Key 临时熔断状态 */
+export const KeyCircuitState = {
+    NORMAL: 'normal', // 正常候选
+    COOLING: 'cooling', // 冷却中，暂不参与选择
+    HALF_OPEN: 'half-open' // 恢复试用，有限并发探测
+}
+
+const KEY_RECOVERY_POLICIES = new Set(Object.values(KeyRecoveryPolicy))
+const KEY_CIRCUIT_STATES = new Set(Object.values(KeyCircuitState))
+const KEY_FAILURE_TYPES = new Set(['timeout', 'network', 'server', 'quota', 'quota-exhausted', 'credential', 'empty'])
+
+/** 多 Key 熔断默认参数（与 config/config.js 默认值保持一致） */
+const DEFAULT_KEY_CIRCUIT_CONFIG = Object.freeze({
+    failureThreshold: 3,
+    initialCooldownMs: 60000,
+    maxCooldownMs: 1800000,
+    probeTimeoutMs: 60000,
+    maxConcurrentProbes: 1,
+    quotaCooldownMs: 3600000
+})
+
+/** 故障通知去重记录保留时长（毫秒） */
+const KEY_FAILOVER_NOTIFY_DEDUP_TTL = 24 * 60 * 60 * 1000
+
+/**
+ * 规范化恢复策略值，未知值回退默认自动回切（兼容旧配置）。
+ * @param {string} value
+ * @returns {string}
+ */
+function normalizeKeyRecoveryPolicy(value) {
+    return KEY_RECOVERY_POLICIES.has(value) ? value : KeyRecoveryPolicy.AUTO_FAILBACK
+}
+
+/**
+ * 规范化安全原因分类，未知值置空避免把原始错误写入展示/通知。
+ * @param {string} value
+ * @returns {string|null}
+ */
+function normalizeFailureType(value) {
+    return KEY_FAILURE_TYPES.has(value) ? value : null
+}
+
+/**
+ * 将配置值钳制为范围内的整数。
+ * @param {any} value
+ * @param {number} fallback
+ * @param {number} min
+ * @param {number} max
+ * @returns {number}
+ */
+function clampInt(value, fallback, min, max) {
+    const number = Number(value)
+    if (!Number.isFinite(number)) return fallback
+    return Math.min(max, Math.max(min, Math.floor(number)))
+}
+
+/**
+ * 生成 Key 稳定身份标识（用于重排/编辑后绑定故障状态）。
+ * @returns {string}
+ */
+function generateKeyId() {
+    return `key-${crypto.randomBytes(6).toString('hex')}`
+}
+
+/**
+ * 生成一次故障周期的去重标识。
+ * @returns {string}
+ */
+function generateFaultCycleId() {
+    return `fc-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`
+}
+
+/**
+ * 从错误消息中解析 HTTP 状态码。
+ * @param {string} message
+ * @returns {number}
+ */
+function parseHttpStatusFromMessage(message) {
+    const match = String(message || '').match(/\b(?:http\s*)?(400|401|403|404|408|409|422|429|5\d\d)\b/i)
+    return match ? Number(match[1]) : 0
+}
+
+/**
+ * 把带单位的时长转换为毫秒。
+ * @param {string|number} value
+ * @param {string} [unit='s']
+ * @returns {number}
+ */
+function parseDurationMs(value, unit = 's') {
+    const number = Number(value)
+    if (!Number.isFinite(number) || number <= 0) return 0
+    const normalized = String(unit || 's').toLowerCase()
+    if (normalized.startsWith('ms') || normalized.startsWith('millisecond')) return Math.ceil(number)
+    if (normalized.startsWith('h')) return Math.ceil(number * 60 * 60 * 1000)
+    if (normalized.startsWith('m') && !normalized.startsWith('ms')) return Math.ceil(number * 60 * 1000)
+    return Math.ceil(number * 1000)
+}
+
+/**
+ * 解析 Retry-After / 额度重置时间（显式毫秒值、Retry-After 秒数、自然语言时长或 ISO 时间）。
+ * @param {string} message
+ * @param {number} retryAfterMs
+ * @returns {number} 毫秒数；无法解析返回 0
+ */
+function parseRetryAfterMs(message, retryAfterMs) {
+    const explicit = Number(retryAfterMs)
+    if (Number.isFinite(explicit) && explicit > 0) return explicit
+    const text = String(message || '')
+    if (!text) return 0
+    const headerMatch = text.match(
+        /retry[-\s]?after\s*[:=]?\s*(\d+(?:\.\d+)?)(?:\s*(ms|milliseconds?|s|sec(?:ond)?s?|m|min(?:ute)?s?|h|hours?))?/i
+    )
+    if (headerMatch) return parseDurationMs(headerMatch[1], headerMatch[2] || 's')
+    const durationMatch = text.match(
+        /(?:try again in|retry in|resets? (?:in|after)|reset after|available in)\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec(?:ond)?s?|m|min(?:ute)?s?|h|hours?)/i
+    )
+    if (durationMatch) return parseDurationMs(durationMatch[1], durationMatch[2])
+    const isoMatch = text.match(/(?:resets? at|reset at)\s*([0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.]+Z?)/i)
+    if (isoMatch) {
+        const timestamp = Date.parse(isoMatch[1].replace(' ', 'T'))
+        if (Number.isFinite(timestamp) && timestamp > Date.now()) return timestamp - Date.now()
+    }
+    return 0
+}
+
 /**
  * @class ChannelManager
  * @classdesc 渠道管理器 - 负责管理API渠道的选择、负载均衡和故障转移
@@ -241,6 +373,8 @@ export class ChannelManager {
         this.keyStats = new Map()
         /** @type {Map<string, Promise<Array>>} 模型列表请求去重 */
         this.modelFetchPromises = new Map()
+        /** @type {Map<string, number>} 故障切换通知去重记录（渠道:Key:周期 -> 时间戳） */
+        this.keyFailoverNotifyDedup = new Map()
         /** @type {boolean} 是否已初始化 */
         this.initialized = false
         /** @type {NodeJS.Timeout|null} 健康检查定时器 */
@@ -474,6 +608,13 @@ export class ChannelManager {
                       ? 0
                       : null
 
+            const normalizedApiKeys = this.normalizeApiKeys(channelConfig.apiKeys || [])
+            const persistedWorkingKeyId =
+                typeof channelConfig.workingKeyId === 'string' &&
+                normalizedApiKeys.some(k => k && k.id === channelConfig.workingKeyId)
+                    ? channelConfig.workingKeyId
+                    : null
+
             this.channels.set(channelConfig.id, {
                 ...channelConfig,
                 baseUrl: normalizedUrls[selectedBaseUrlIndex] || normalizedUrls[0] || '', // 兼容旧代码
@@ -501,9 +642,14 @@ export class ChannelManager {
                 // 自定义路径配置
                 chatPath: channelConfig.chatPath || '',
                 modelsPath: channelConfig.modelsPath || '',
-                // 多APIKey支持
-                apiKeys: this.normalizeApiKeys(channelConfig.apiKeys || []),
+                // 多APIKey支持（含稳定 id 与持久化的临时熔断状态）
+                apiKeys: normalizedApiKeys,
                 strategy: channelConfig.strategy || KeyStrategy.ROUND_ROBIN,
+                // 恢复策略：自动回切（默认，保持旧用户行为）或保持备用
+                keyRecoveryPolicy: normalizeKeyRecoveryPolicy(channelConfig.keyRecoveryPolicy),
+                workingKeyId: persistedWorkingKeyId,
+                keyFaultCycleId: channelConfig.keyFaultCycleId || null,
+                allKeysUnavailableNotifiedAt: channelConfig.allKeysUnavailableNotifiedAt || null,
                 // 拓展覆盖配置
                 overrides: {
                     ...(channelConfig.overrides || {}),
@@ -530,35 +676,1062 @@ export class ChannelManager {
     }
 
     /**
+     * 规范化多 Key 列表，并为每把 Key 分配/沿用稳定 id。
+     *
+     * 修改 Key 列表时传入旧列表作为 previousKeys：按 id 优先、凭据值次之匹配旧身份，
+     * 重排不会让故障/粘滞状态串到另一把 Key；凭据变化会清除该 Key 的故障状态并允许重新尝试。
+     * 旧数据中历史累计 errorCount 仅作为统计保留，不再永久排除临时故障恢复后的 Key。
+     *
      * @param {Array} keys - 原始key数组
+     * @param {Array} [previousKeys=[]] - 变更前的 Key 列表（用于稳定身份与状态迁移）
      * @returns {Array} 标准化后的key对象数组
      */
-    normalizeApiKeys(keys) {
+    normalizeApiKeys(keys, previousKeys = []) {
         if (!Array.isArray(keys)) return []
-        return keys.map((k, index) => {
-            if (typeof k === 'string') {
-                return {
-                    key: k,
-                    name: `Key ${index + 1}`,
-                    enabled: true,
-                    weight: 100,
-                    usageCount: 0,
-                    errorCount: 0,
-                    lastUsed: null,
-                    lastError: null
+        const now = Date.now()
+        const cfg = this.getKeyCircuitConfig()
+        const previousList = Array.isArray(previousKeys) ? previousKeys.filter(k => k && typeof k === 'object') : []
+        const previousById = new Map()
+        const previousByKey = new Map()
+        for (const prev of previousList) {
+            if (typeof prev.id === 'string' && prev.id) previousById.set(prev.id, prev)
+            if (typeof prev.key === 'string' && prev.key) {
+                if (!previousByKey.has(prev.key)) previousByKey.set(prev.key, [])
+                previousByKey.get(prev.key).push(prev)
+            }
+        }
+        const claimed = new Set()
+        const usedIds = new Set()
+        const normalized = []
+
+        keys.forEach((raw, index) => {
+            const src = typeof raw === 'string' ? { key: raw } : raw && typeof raw === 'object' ? raw : null
+            if (!src) return
+            const explicitId = typeof src.id === 'string' && src.id ? src.id : null
+            let prev = explicitId ? previousById.get(explicitId) || null : null
+            if (prev && claimed.has(prev)) prev = null
+            if (!prev && typeof src.key === 'string' && src.key) {
+                const candidates = (previousByKey.get(src.key) || []).filter(item => !claimed.has(item))
+                if (candidates.length > 0) prev = candidates[0]
+            }
+            if (prev) claimed.add(prev)
+
+            let id = prev?.id || explicitId || generateKeyId()
+            if (usedIds.has(id)) id = generateKeyId()
+            usedIds.add(id)
+
+            const credentialChanged = Boolean(prev && prev.key !== src.key)
+            const stateSource = prev && !credentialChanged ? prev : src
+            const legacyErrorCount = Number(stateSource.errorCount) || 0
+            const legacyLastError = Number(stateSource.lastError) || 0
+            const hasCircuitState = KEY_CIRCUIT_STATES.has(stateSource.circuitState)
+            let circuitState = hasCircuitState ? stateSource.circuitState : KeyCircuitState.NORMAL
+            let cooldownUntil =
+                Number.isFinite(Number(stateSource.cooldownUntil)) && Number(stateSource.cooldownUntil) > 0
+                    ? Number(stateSource.cooldownUntil)
+                    : null
+            let cooldownLevel = clampInt(stateSource.cooldownLevel, 0, 0, 20)
+            let consecutiveFailures = clampInt(stateSource.consecutiveFailures, 0, 0, 100000)
+            let credentialInvalid = stateSource.credentialInvalid === true
+            let lastFailureAt =
+                Number.isFinite(Number(stateSource.lastFailureAt)) && Number(stateSource.lastFailureAt) > 0
+                    ? Number(stateSource.lastFailureAt)
+                    : null
+            let lastFailureType = normalizeFailureType(stateSource.lastFailureType)
+            let faultCycleId =
+                typeof stateSource.faultCycleId === 'string' && stateSource.faultCycleId
+                    ? stateSource.faultCycleId
+                    : null
+            let notifiedCycleId =
+                typeof stateSource.notifiedCycleId === 'string' && stateSource.notifiedCycleId
+                    ? stateSource.notifiedCycleId
+                    : null
+
+            if (credentialChanged) {
+                circuitState = KeyCircuitState.NORMAL
+                cooldownUntil = null
+                cooldownLevel = 0
+                consecutiveFailures = 0
+                credentialInvalid = false
+                lastFailureAt = null
+                lastFailureType = null
+                faultCycleId = null
+                notifiedCycleId = null
+            } else if (!hasCircuitState && legacyErrorCount >= 10 && legacyLastError > 0) {
+                // 旧版“累计 10 次永久排除”迁移：仅在最近错误仍处于初始冷却窗口内时短暂隔离，否则允许受控重试
+                if (now - legacyLastError < cfg.initialCooldownMs) {
+                    circuitState = KeyCircuitState.COOLING
+                    cooldownUntil = legacyLastError + cfg.initialCooldownMs
                 }
             }
+
+            if (credentialInvalid) {
+                circuitState = KeyCircuitState.COOLING
+                cooldownUntil = null
+            } else if (circuitState === KeyCircuitState.COOLING) {
+                if (cooldownUntil === null) {
+                    circuitState = KeyCircuitState.HALF_OPEN
+                } else if (cooldownUntil <= now) {
+                    circuitState = KeyCircuitState.HALF_OPEN
+                    cooldownUntil = null
+                }
+            }
+            if (circuitState === KeyCircuitState.HALF_OPEN) {
+                cooldownUntil = null
+            }
+            if (circuitState === KeyCircuitState.NORMAL && !credentialInvalid) {
+                consecutiveFailures = Math.min(consecutiveFailures, Math.max(0, cfg.failureThreshold - 1))
+            }
+
+            const usageCountValue = Number(src.usageCount)
+            const errorCountValue = Number(src.errorCount)
+            const lastUsedValue = Number(src.lastUsed)
+            const lastErrorValue = Number(src.lastError)
+            const name =
+                (typeof src.name === 'string' && src.name) ||
+                (typeof prev?.name === 'string' && prev.name) ||
+                `Key ${index + 1}`
+
+            normalized.push({
+                id,
+                key: src.key,
+                name,
+                enabled: typeof src.enabled === 'boolean' ? src.enabled : prev ? prev.enabled !== false : true,
+                weight:
+                    Number.isFinite(Number(src.weight)) && Number(src.weight) > 0
+                        ? Number(src.weight)
+                        : prev?.weight || 100,
+                usageCount: Number.isFinite(usageCountValue) ? usageCountValue : prev?.usageCount || 0,
+                errorCount: Number.isFinite(errorCountValue) ? errorCountValue : prev?.errorCount || 0,
+                lastUsed: Number.isFinite(lastUsedValue) && lastUsedValue > 0 ? lastUsedValue : prev?.lastUsed || null,
+                lastError:
+                    Number.isFinite(lastErrorValue) && lastErrorValue > 0 ? lastErrorValue : prev?.lastError || null,
+                consecutiveFailures,
+                circuitState,
+                cooldownUntil,
+                cooldownLevel,
+                lastFailureAt,
+                lastFailureType,
+                credentialInvalid,
+                faultCycleId,
+                notifiedCycleId,
+                _probeInFlight: 0,
+                _probeStartedAt: null,
+                _manualSwitchPending: false
+            })
+        })
+
+        return normalized
+    }
+
+    /**
+     * 读取多 Key 熔断配置（llm.keyCircuitBreaker），非法值回退默认值。
+     * @returns {{failureThreshold: number, initialCooldownMs: number, maxCooldownMs: number, probeTimeoutMs: number, maxConcurrentProbes: number, quotaCooldownMs: number}}
+     */
+    getKeyCircuitConfig() {
+        const raw = config.get('llm.keyCircuitBreaker') || {}
+        const maxBound = 7 * 24 * 60 * 60 * 1000
+        const failureThreshold = clampInt(raw.failureThreshold, DEFAULT_KEY_CIRCUIT_CONFIG.failureThreshold, 1, 100)
+        const initialCooldownMs = clampInt(
+            raw.initialCooldownMs,
+            DEFAULT_KEY_CIRCUIT_CONFIG.initialCooldownMs,
+            1000,
+            maxBound
+        )
+        const maxCooldownMs = Math.max(
+            initialCooldownMs,
+            clampInt(raw.maxCooldownMs, DEFAULT_KEY_CIRCUIT_CONFIG.maxCooldownMs, 1000, maxBound)
+        )
+        const probeTimeoutMs = clampInt(
+            raw.probeTimeoutMs,
+            DEFAULT_KEY_CIRCUIT_CONFIG.probeTimeoutMs,
+            1000,
+            60 * 60 * 1000
+        )
+        const maxConcurrentProbes = clampInt(
+            raw.maxConcurrentProbes,
+            DEFAULT_KEY_CIRCUIT_CONFIG.maxConcurrentProbes,
+            1,
+            10
+        )
+        const quotaCooldownMs = clampInt(
+            raw.quotaCooldownMs,
+            DEFAULT_KEY_CIRCUIT_CONFIG.quotaCooldownMs,
+            60000,
+            30 * 24 * 60 * 60 * 1000
+        )
+        return {
+            failureThreshold,
+            initialCooldownMs,
+            maxCooldownMs,
+            probeTimeoutMs,
+            maxConcurrentProbes,
+            quotaCooldownMs
+        }
+    }
+
+    /**
+     * 按错误原因分类 Key 健康影响。
+     *
+     * - 超时/连接/临时 5xx/空响应：计入连续失败，可自动恢复；
+     * - 429：计入并尊重 Retry-After，区分短期限流与额度耗尽；
+     * - 401/明确无效凭据：标记凭据待人工处理；403 仅在明确凭据无效时计入；
+     * - 400 参数错误/模型不兼容/用户取消/本地异常：不计入 Key 健康失败。
+     *
+     * @param {string} errorType - LlmDelegator 分类的错误类型
+     * @param {string} [errorMessage=''] - 错误消息（仅用于安全分类，不落盘/不通知原文）
+     * @param {number} [statusCode=0] - HTTP 状态码
+     * @param {number} [retryAfterMs=0] - 上游 Retry-After 转换后的毫秒数
+     * @returns {{counts: boolean, kind: string, reason: string, credential: boolean, retryAfterMs: number}}
+     */
+    classifyKeyFailure(errorType, errorMessage = '', statusCode = 0, retryAfterMs = 0) {
+        const message = String(errorMessage || '').toLowerCase()
+        const explicitStatus = Number(statusCode)
+        const status =
+            Number.isFinite(explicitStatus) && explicitStatus > 0 ? explicitStatus : parseHttpStatusFromMessage(message)
+        const retryAfter = parseRetryAfterMs(message, retryAfterMs)
+
+        if (status === 429 || errorType === 'quota') {
+            const exhausted =
+                /insufficient[_\s-]?quota|exhausted your current quota|billing|balance|余额|额度.*(?:耗尽|用尽|不足)/.test(
+                    message
+                ) && !/rate[_\s-]?limit/.test(message)
+            return exhausted
+                ? {
+                      counts: true,
+                      kind: 'quota-exhausted',
+                      reason: 'quota-exhausted',
+                      credential: false,
+                      retryAfterMs: retryAfter
+                  }
+                : { counts: true, kind: 'quota', reason: 'quota', credential: false, retryAfterMs: retryAfter }
+        }
+
+        if (status === 403) {
+            // 403 可能是权限/模型范围/临时拦截，默认不熔断整把 Key；仅明确凭据无效才标记待处理
+            const credential =
+                /invalid[_\s-]?api[_\s-]?key|incorrect api key|unauthorized|account.*(?:disabled|deactivated|suspended)|invalid.*credential|凭据.*无效/.test(
+                    message
+                )
+            return credential
+                ? { counts: true, kind: 'credential', reason: 'credential', credential: true, retryAfterMs: retryAfter }
+                : { counts: false, kind: 'forbidden', reason: 'forbidden', credential: false, retryAfterMs: retryAfter }
+        }
+
+        if (status === 401 || errorType === 'auth') {
             return {
-                key: k.key,
-                name: k.name || `Key ${index + 1}`,
-                enabled: k.enabled !== false,
-                weight: k.weight || 100,
-                usageCount: k.usageCount || 0,
-                errorCount: k.errorCount || 0,
-                lastUsed: k.lastUsed || null,
-                lastError: k.lastError || null
+                counts: true,
+                kind: 'credential',
+                reason: 'credential',
+                credential: true,
+                retryAfterMs: retryAfter
+            }
+        }
+
+        if (
+            status === 400 ||
+            status === 404 ||
+            status === 422 ||
+            errorType === 'client' ||
+            errorType === 'model-mismatch' ||
+            errorType === 'aborted' ||
+            errorType === 'content-filter'
+        ) {
+            return { counts: false, kind: 'client', reason: errorType || 'client', credential: false, retryAfterMs: 0 }
+        }
+
+        if (errorType === 'timeout' || status === 408 || /timeout|timed out|etimedout/.test(message)) {
+            return { counts: true, kind: 'timeout', reason: 'timeout', credential: false, retryAfterMs: retryAfter }
+        }
+        if (errorType === 'network' || /econnreset|econnrefused|enotfound|socket hang up|network/.test(message)) {
+            return { counts: true, kind: 'network', reason: 'network', credential: false, retryAfterMs: retryAfter }
+        }
+        if (errorType === 'server' || status >= 500) {
+            return { counts: true, kind: 'server', reason: 'server', credential: false, retryAfterMs: retryAfter }
+        }
+        if (errorType === 'empty') {
+            return { counts: true, kind: 'empty', reason: 'empty', credential: false, retryAfterMs: retryAfter }
+        }
+        return { counts: false, kind: 'ignored', reason: 'ignored', credential: false, retryAfterMs: 0 }
+    }
+
+    /**
+     * 计算本次冷却时长：普通临时故障按初始冷却指数递增并有上限；429 尊重 Retry-After；额度耗尽使用长冷却；凭据无效不自动恢复。
+     * @param {number} level - 递增冷却级别（从 1 开始）
+     * @param {{kind: string, credential: boolean, retryAfterMs: number}} classification
+     * @param {Object} cfg - 熔断配置
+     * @returns {number|null} 冷却毫秒数；null 表示需人工处理
+     */
+    computeKeyCooldownMs(level, classification, cfg) {
+        if (classification.credential) return null
+        const retryAfter = Math.max(0, Number(classification.retryAfterMs) || 0)
+        const exponent = Math.max(0, Math.floor(level) - 1)
+        if (classification.kind === 'quota-exhausted') {
+            const base = Math.max(cfg.quotaCooldownMs, cfg.initialCooldownMs)
+            const capped = Math.min(Math.max(cfg.maxCooldownMs, cfg.quotaCooldownMs), base * 2 ** exponent)
+            return Math.max(retryAfter, capped)
+        }
+        const base =
+            classification.kind === 'quota' ? Math.max(cfg.initialCooldownMs, retryAfter) : cfg.initialCooldownMs
+        const capped = Math.min(cfg.maxCooldownMs, base * 2 ** exponent)
+        return Math.max(capped, retryAfter)
+    }
+
+    /**
+     * 只读判断单把 Key 当前可用性（不占用恢复试用名额）。
+     * @param {string|Object} key
+     * @param {number} now
+     * @param {Object} cfg
+     * @returns {{available: boolean, probe: boolean, reason: string, nextAt?: number}}
+     */
+    getKeyAvailability(key, now = Date.now(), cfg = this.getKeyCircuitConfig()) {
+        if (typeof key === 'string') return { available: true, probe: false, reason: 'available' }
+        if (!key || key.enabled === false) return { available: false, probe: false, reason: 'manual-disabled' }
+        if (key.credentialInvalid) return { available: false, probe: false, reason: 'credential' }
+        const state = key.circuitState || KeyCircuitState.NORMAL
+        if (state === KeyCircuitState.COOLING) {
+            const until = Number(key.cooldownUntil) || 0
+            if (until > now) return { available: false, probe: false, reason: 'cooling', nextAt: until }
+            return { available: true, probe: true, reason: 'cooldown-expired' }
+        }
+        if (state === KeyCircuitState.HALF_OPEN) {
+            const started = Number(key._probeStartedAt) || 0
+            const inFlight = Number(key._probeInFlight) || 0
+            if (started && now - started >= cfg.probeTimeoutMs) {
+                return { available: true, probe: true, reason: 'probe-timeout' }
+            }
+            if (inFlight >= cfg.maxConcurrentProbes) {
+                return { available: false, probe: false, reason: 'probing' }
+            }
+            return { available: true, probe: true, reason: 'probe' }
+        }
+        return { available: true, probe: false, reason: 'available' }
+    }
+
+    /**
+     * 释放超时的恢复试用名额，避免探测请求永久占用。
+     * @param {Object} key
+     * @param {Object} cfg
+     * @param {number} now
+     * @returns {boolean} 是否释放了名额
+     */
+    releaseExpiredProbe(key, cfg, now = Date.now()) {
+        if (!key || typeof key !== 'object') return false
+        const inFlight = Number(key._probeInFlight) || 0
+        if (inFlight <= 0) return false
+        const started = Number(key._probeStartedAt) || 0
+        if (started && now - started >= cfg.probeTimeoutMs) {
+            key._probeInFlight = 0
+            key._probeStartedAt = null
+            return true
+        }
+        return false
+    }
+
+    /**
+     * 尝试占用恢复试用名额（单飞/并发上限），冷却到期时转为 half-open。
+     * @param {string|Object} key
+     * @param {Object} cfg
+     * @param {number} now
+     * @returns {{ok: boolean, probe: boolean, nextAt?: number}}
+     */
+    acquireKeyProbe(key, cfg, now = Date.now()) {
+        if (typeof key === 'string') return { ok: true, probe: false }
+        if (!key || key.enabled === false || key.credentialInvalid) return { ok: false, probe: false }
+        const state = key.circuitState || KeyCircuitState.NORMAL
+        if (state === KeyCircuitState.NORMAL) return { ok: true, probe: false }
+        if (state === KeyCircuitState.COOLING) {
+            const until = Number(key.cooldownUntil) || 0
+            if (until > now) return { ok: false, probe: false, nextAt: until }
+            key.circuitState = KeyCircuitState.HALF_OPEN
+            key.cooldownUntil = null
+            key._probeInFlight = 1
+            key._probeStartedAt = now
+            return { ok: true, probe: true }
+        }
+        // half-open：超时先释放，再按并发上限分配名额
+        this.releaseExpiredProbe(key, cfg, now)
+        if ((Number(key._probeInFlight) || 0) >= cfg.maxConcurrentProbes) {
+            return { ok: false, probe: false }
+        }
+        key._probeInFlight = (Number(key._probeInFlight) || 0) + 1
+        if (!key._probeStartedAt) key._probeStartedAt = now
+        return { ok: true, probe: true }
+    }
+
+    /**
+     * 释放单把 Key 的恢复试用名额。
+     * @param {Object} key
+     */
+    releaseKeyProbeByKey(key) {
+        if (!key || typeof key !== 'object') return
+        const inFlight = Number(key._probeInFlight) || 0
+        if (inFlight <= 0) {
+            key._probeInFlight = 0
+            key._probeStartedAt = null
+            return
+        }
+        key._probeInFlight = inFlight - 1
+        if (key._probeInFlight === 0) key._probeStartedAt = null
+    }
+
+    /**
+     * 按渠道与索引（或稳定 id）释放恢复试用名额。
+     * @param {string} channelId
+     * @param {number} keyIndex
+     * @param {string|null} [keyId=null]
+     */
+    releaseKeyProbe(channelId, keyIndex, keyId = null) {
+        const channel = this.channels.get(channelId)
+        if (!channel?.apiKeys) return
+        let key = null
+        if (keyId) key = channel.apiKeys.find(item => item && typeof item === 'object' && item.id === keyId) || null
+        if (!key && Number.isInteger(keyIndex) && keyIndex >= 0) key = channel.apiKeys[keyIndex] || null
+        if (key) this.releaseKeyProbeByKey(key)
+    }
+
+    /**
+     * 判断 Key 是否仍属于候选池（启用、凭据可用且未处于未到期的冷却中）。
+     * @param {string|Object} key
+     * @param {number} now
+     * @param {Object} cfg
+     * @returns {boolean}
+     */
+    isKeyEligible(key, now = Date.now(), cfg = this.getKeyCircuitConfig()) {
+        if (typeof key === 'string') return true
+        if (!key || key.enabled === false || key.credentialInvalid) return false
+        if (key.circuitState === KeyCircuitState.COOLING) {
+            const until = Number(key.cooldownUntil) || 0
+            return until <= now
+        }
+        return true
+    }
+
+    /**
+     * 渠道是否至少有一把可恢复/可用的 Key；旧单 Key 渠道按 apiKey 判断。
+     * @param {Object} channel
+     * @param {number} [now]
+     * @param {Object} [cfg]
+     * @returns {boolean}
+     */
+    hasUsableKey(channel, now = Date.now(), cfg = this.getKeyCircuitConfig()) {
+        if (!channel || channel.enabled === false) return false
+        if (!Array.isArray(channel.apiKeys) || channel.apiKeys.length === 0) return Boolean(channel.apiKey)
+        return channel.apiKeys.some(key => this.isKeyEligible(key, now, cfg))
+    }
+
+    /**
+     * 取渠道原主 Key（列表第一把，含临时冷却/凭据待处理，保证稳定指向原主 Key）。
+     * 手动禁用不会移除原主 Key 身份；是否参与选路由可用性决定。
+     * @param {Object} channel
+     * @returns {{key: string|Object, index: number}|null}
+     */
+    getPrimaryKeyEntry(channel) {
+        if (!Array.isArray(channel?.apiKeys) || channel.apiKeys.length === 0) return null
+        return { key: channel.apiKeys[0], index: 0 }
+    }
+
+    /**
+     * 获取 Key 展示名称（不包含凭据值）。
+     * @param {Object} channel
+     * @param {string|Object} key
+     * @param {number} index
+     * @returns {string}
+     */
+    getKeyDisplayName(channel, key, index) {
+        if (key && typeof key === 'object' && typeof key.name === 'string' && key.name) return key.name
+        return `Key#${index + 1}`
+    }
+
+    /**
+     * 按稳定 id 或索引查找 Key 索引。
+     * @param {Object} channel
+     * @param {string|number} keyIdOrIndex
+     * @returns {number} 未找到返回 -1
+     */
+    findKeyIndex(channel, keyIdOrIndex) {
+        if (!Array.isArray(channel?.apiKeys)) return -1
+        if (typeof keyIdOrIndex === 'string' && keyIdOrIndex) {
+            const byId = channel.apiKeys.findIndex(k => k && typeof k === 'object' && k.id === keyIdOrIndex)
+            if (byId >= 0) return byId
+            const numeric = Number(keyIdOrIndex)
+            if (Number.isInteger(numeric) && numeric >= 0 && numeric < channel.apiKeys.length) return numeric
+            return -1
+        }
+        const index = Number(keyIdOrIndex)
+        return Number.isInteger(index) && index >= 0 && index < channel.apiKeys.length ? index : -1
+    }
+
+    /**
+     * 判断原主 Key 是否处于故障状态（用于区分故障切换与正常选择）。
+     * @param {Object|null} keyObj
+     * @returns {boolean}
+     */
+    isKeyFaulted(keyObj) {
+        if (!keyObj || typeof keyObj !== 'object') return false
+        return (
+            keyObj.enabled === false ||
+            keyObj.credentialInvalid === true ||
+            keyObj.circuitState === KeyCircuitState.COOLING ||
+            keyObj.circuitState === KeyCircuitState.HALF_OPEN
+        )
+    }
+
+    /**
+     * 在候选池内按渠道策略选择一把 Key，并占用必要的恢复试用名额。
+     * @param {Object} channel
+     * @param {number} now
+     * @param {Object} cfg
+     * @param {Object} [options]
+     * @param {boolean} [options.skipProbeAcquire=false] - 只读预览/测试选 Key：不占用恢复试用名额
+     * @returns {{key: string|Object, index: number, probe: boolean, selectionReason: string}|null}
+     */
+    selectKeyCandidate(channel, now, cfg, options = {}) {
+        const { skipProbeAcquire = false } = options
+        const apiKeys = channel.apiKeys || []
+        const eligible = []
+        apiKeys.forEach((key, index) => {
+            const availability = this.getKeyAvailability(key, now, cfg)
+            if (availability.available) eligible.push({ key, index, availability })
+        })
+        if (eligible.length === 0) return null
+
+        const strategy = channel.strategy || KeyStrategy.ROUND_ROBIN
+        const policy = normalizeKeyRecoveryPolicy(channel.keyRecoveryPolicy)
+        const primaryEntry = this.getPrimaryKeyEntry(channel)
+        const primaryId = primaryEntry?.key && typeof primaryEntry.key === 'object' ? primaryEntry.key.id : null
+        const workingId = typeof channel.workingKeyId === 'string' ? channel.workingKeyId : null
+
+        let ordered = eligible.slice()
+        if (strategy === KeyStrategy.FAILOVER) {
+            // 保持备用：当前工作 Key 可用时持续优先使用，不自动抢回主 Key
+            if (policy === KeyRecoveryPolicy.KEEP_BACKUP && workingId) {
+                const workingIndex = ordered.findIndex(item => item.key && item.key.id === workingId)
+                if (workingIndex > 0) {
+                    const [working] = ordered.splice(workingIndex, 1)
+                    ordered.unshift(working)
+                }
+            }
+        } else if (strategy === KeyStrategy.RANDOM) {
+            for (let i = ordered.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1))
+                ;[ordered[i], ordered[j]] = [ordered[j], ordered[i]]
+            }
+        } else if (strategy === KeyStrategy.WEIGHTED) {
+            // 加权随机排列（无放回），保留原有加权语义
+            ordered = ordered
+                .map(item => ({
+                    item,
+                    score: Math.random() ** (1 / Math.max(1, Number(item.key?.weight) || 100))
+                }))
+                .sort((a, b) => b.score - a.score)
+                .map(entry => entry.item)
+        } else if (strategy === KeyStrategy.LEAST_USED) {
+            ordered.sort((a, b) => (Number(a.key?.usageCount) || 0) - (Number(b.key?.usageCount) || 0))
+        } else {
+            // round-robin：按可用候选旋转起始位置
+            const start = Math.max(0, Number(channel.keyIndex) || 0) % ordered.length
+            ordered = [...ordered.slice(start), ...ordered.slice(0, start)]
+        }
+        // 手动切回的 Key 必须优先进入下一次受控恢复试用，不能被正常 Key 抢占
+        const manualIndex = ordered.findIndex(
+            item => item.key && typeof item.key === 'object' && item.key._manualSwitchPending === true
+        )
+        if (manualIndex > 0) {
+            const [manual] = ordered.splice(manualIndex, 1)
+            ordered.unshift(manual)
+        }
+
+        for (const entry of ordered) {
+            const keyObj = entry.key && typeof entry.key === 'object' ? entry.key : null
+            const isPrimary = Boolean(primaryId && keyObj?.id === primaryId)
+            const isWorking = Boolean(workingId && keyObj?.id === workingId)
+            const manualPending = keyObj?._manualSwitchPending === true
+            const permit = skipProbeAcquire
+                ? { ok: true, probe: Boolean(entry.availability.probe) }
+                : this.acquireKeyProbe(entry.key, cfg, now)
+            if (!permit.ok) continue
+            if (keyObj && manualPending && permit.probe) keyObj._manualSwitchPending = false
+
+            let selectionReason = 'normal'
+            if (strategy === KeyStrategy.FAILOVER) {
+                if (permit.probe) {
+                    if (manualPending) {
+                        selectionReason = 'manual-switch'
+                    } else if (
+                        policy === KeyRecoveryPolicy.AUTO_FAILBACK &&
+                        isPrimary &&
+                        workingId &&
+                        workingId !== primaryId
+                    ) {
+                        selectionReason = 'failback'
+                    } else {
+                        selectionReason = 'probe'
+                    }
+                } else if (policy === KeyRecoveryPolicy.KEEP_BACKUP) {
+                    if (isWorking) {
+                        selectionReason = 'sticky'
+                    } else if (isPrimary && workingId && workingId !== primaryId) {
+                        // 备用故障后重新选路，不属于自动回切
+                        selectionReason = 'reselect'
+                    } else if (!isPrimary && primaryId) {
+                        const primaryKey = apiKeys.find(k => k && typeof k === 'object' && k.id === primaryId)
+                        selectionReason = this.isKeyFaulted(primaryKey) ? 'failover' : 'normal'
+                    }
+                } else if (!isPrimary && primaryId) {
+                    const primaryKey = apiKeys.find(k => k && typeof k === 'object' && k.id === primaryId)
+                    selectionReason = this.isKeyFaulted(primaryKey) ? 'failover' : 'normal'
+                } else if (isPrimary && workingId && workingId !== primaryId) {
+                    selectionReason = 'failback'
+                }
+            } else if (permit.probe) {
+                selectionReason = manualPending ? 'manual-switch' : 'probe'
+            }
+
+            if (strategy === KeyStrategy.ROUND_ROBIN) {
+                const position = eligible.findIndex(item => item.index === entry.index)
+                if (position >= 0) channel.keyIndex = (position + 1) % eligible.length
+            }
+            return {
+                key: entry.key,
+                index: entry.index,
+                probe: permit.probe,
+                selectionReason
+            }
+        }
+        return null
+    }
+
+    /**
+     * 收集当前 Key 运行状态（面板展示/API 使用，不含凭据明文）。
+     * @param {Object} channel
+     * @returns {Object}
+     */
+    getChannelKeyStatus(channel) {
+        const cfg = this.getKeyCircuitConfig()
+        const now = Date.now()
+        const policy = normalizeKeyRecoveryPolicy(channel?.keyRecoveryPolicy)
+        const primaryEntry = this.getPrimaryKeyEntry(channel)
+        const primaryKey = primaryEntry?.key && typeof primaryEntry.key === 'object' ? primaryEntry.key : null
+        const primaryId = primaryKey?.id || null
+        const keys = []
+        for (let index = 0; index < (channel?.apiKeys?.length || 0); index++) {
+            const key = channel.apiKeys[index]
+            const keyObj = key && typeof key === 'object' ? key : null
+            const availability = this.getKeyAvailability(key, now, cfg)
+            const name = this.getKeyDisplayName(channel, key, index)
+            const previewValue = typeof key === 'string' ? key : keyObj?.key || ''
+            keys.push({
+                id: keyObj?.id || null,
+                index,
+                name,
+                keyPreview: previewValue ? `${previewValue.slice(0, 8)}...${previewValue.slice(-4)}` : 'N/A',
+                enabled: keyObj ? keyObj.enabled !== false : true,
+                weight: keyObj?.weight || 100,
+                usageCount: keyObj?.usageCount || 0,
+                errorCount: keyObj?.errorCount || 0,
+                lastUsed: keyObj?.lastUsed || null,
+                lastError: keyObj?.lastError || null,
+                consecutiveFailures: keyObj?.consecutiveFailures || 0,
+                circuitState: keyObj?.circuitState || KeyCircuitState.NORMAL,
+                cooldownUntil: keyObj?.cooldownUntil || null,
+                cooldownLevel: keyObj?.cooldownLevel || 0,
+                lastFailureAt: keyObj?.lastFailureAt || null,
+                lastFailureType: normalizeFailureType(keyObj?.lastFailureType),
+                credentialInvalid: keyObj?.credentialInvalid === true,
+                availability: availability.available
+                    ? availability.probe
+                        ? 'probe-ready'
+                        : 'available'
+                    : availability.reason,
+                nextRetryAt:
+                    keyObj?.circuitState === KeyCircuitState.COOLING && keyObj.cooldownUntil > now
+                        ? keyObj.cooldownUntil
+                        : availability.available && availability.probe
+                          ? now
+                          : null,
+                isWorking: Boolean(keyObj?.id && channel.workingKeyId === keyObj.id),
+                isPrimary: Boolean(keyObj?.id && primaryId && keyObj.id === primaryId)
+            })
+        }
+        const workingKey = keys.find(item => item.isWorking) || null
+        const coolingKeys = keys.filter(
+            item =>
+                item.enabled &&
+                !item.credentialInvalid &&
+                item.circuitState === KeyCircuitState.COOLING &&
+                item.cooldownUntil &&
+                item.cooldownUntil > now
+        )
+        const hasEligible = keys.some(
+            item => item.enabled && !item.credentialInvalid && item.availability !== 'cooling'
+        )
+        const allUnavailable = keys.length > 0 && !hasEligible
+        let nextRecoveryAt = null
+        if (coolingKeys.length > 0) {
+            nextRecoveryAt = Math.min(...coolingKeys.map(item => item.cooldownUntil))
+        } else if (
+            keys.some(
+                item => item.enabled && !item.credentialInvalid && item.circuitState === KeyCircuitState.HALF_OPEN
+            )
+        ) {
+            nextRecoveryAt = now
+        }
+        return {
+            channelId: channel?.id || null,
+            policy: {
+                value: policy,
+                label: policy === KeyRecoveryPolicy.KEEP_BACKUP ? '保持备用' : '自动回切'
+            },
+            workingKeyId: workingKey?.id || null,
+            workingKeyName: workingKey?.name || null,
+            primaryKeyId: primaryId,
+            primaryKeyName: primaryEntry ? this.getKeyDisplayName(channel, primaryEntry.key, primaryEntry.index) : null,
+            nextRecoveryAt,
+            allUnavailable,
+            keys
+        }
+    }
+
+    /**
+     * 单 Key 渠道的错误冷却时长（沿用历史动态冷却：1 次 30s、2 次 60s、3 次及以上 5min）。
+     * @param {Object} channel
+     * @returns {number} 毫秒
+     */
+    getChannelErrorCooldownMs(channel) {
+        const errorCount = Number(channel?.errorCount) || 0
+        if (errorCount <= 0) return 0
+        if (errorCount === 1) return 30 * 1000
+        if (errorCount === 2) return 60 * 1000
+        return 5 * 60 * 1000
+    }
+
+    /**
+     * 单 Key 渠道的错误冷却是否仍在生效。
+     * @param {Object} channel
+     * @param {number} [now]
+     * @returns {boolean}
+     */
+    isChannelErrorCooldownActive(channel, now = Date.now()) {
+        const lastErrorTime = Number(channel?.lastErrorTime) || 0
+        const cooldownMs = this.getChannelErrorCooldownMs(channel)
+        return Boolean(lastErrorTime && cooldownMs > 0 && now - lastErrorTime < cooldownMs)
+    }
+
+    /**
+     * 渠道是否可参与选路。
+     *
+     * - 手动禁用（enabled=false）或 status=disabled 的渠道永不自动恢复；
+     * - 多 Key 渠道由 Key 级熔断状态决定，旧 status=error/quota 不永久挡住可恢复的 Key；
+     * - 单 Key 渠道保留渠道级冷却，但冷却到期后可恢复，不因旧 error 状态被永久排除。
+     *
+     * @param {Object} channel
+     * @param {number} [now]
+     * @param {Object} [cfg]
+     * @returns {boolean}
+     */
+    isChannelSelectable(channel, now = Date.now(), cfg = this.getKeyCircuitConfig()) {
+        if (!channel || channel.enabled === false) return false
+        if (channel.status === ChannelStatus.DISABLED) return false
+        const hasMultiKey = Array.isArray(channel.apiKeys) && channel.apiKeys.length > 1
+        if (hasMultiKey) {
+            // 多 Key 渠道由 Key 级熔断决定；旧渠道级 error/quota 状态不永久挡住可恢复的 Key
+            return this.hasUsableKey(channel, now, cfg)
+        }
+        if (Array.isArray(channel.apiKeys) && channel.apiKeys.length === 1) {
+            if (!this.hasUsableKey(channel, now, cfg)) return false
+        } else if (!channel.apiKey) {
+            return false
+        }
+        if (channel.status === ChannelStatus.QUOTA_EXCEEDED) {
+            const lastErrorTime = Number(channel.lastErrorTime) || 0
+            if (lastErrorTime && now - lastErrorTime < cfg.quotaCooldownMs) return false
+            return true
+        }
+        return !this.isChannelErrorCooldownActive(channel, now)
+    }
+
+    /**
+     * 重置指定 Key 的临时故障状态（保留历史 errorCount；不自动恢复手动禁用）。
+     * @param {string} channelId
+     * @param {string|number} keyIdOrIndex
+     * @param {Object} [options]
+     * @param {boolean} [options.clearCredential=false] - 是否同时清除凭据待处理标记
+     * @returns {Object|null} 更新后的 Key 运行状态
+     */
+    resetChannelKey(channelId, keyIdOrIndex, options = {}) {
+        const channel = this.channels.get(channelId)
+        if (!channel) return null
+        const index = this.findKeyIndex(channel, keyIdOrIndex)
+        if (index < 0) return null
+        const key = channel.apiKeys[index]
+        if (key && typeof key === 'object') {
+            key.consecutiveFailures = 0
+            // 保留凭据待处理时维持冷却态（不可自动恢复），其余恢复为正常候选
+            key.circuitState =
+                key.credentialInvalid && options.clearCredential !== true
+                    ? KeyCircuitState.COOLING
+                    : KeyCircuitState.NORMAL
+            key.cooldownUntil = null
+            key.cooldownLevel = 0
+            key.lastFailureAt = null
+            key.lastFailureType = null
+            key.faultCycleId = null
+            key.notifiedCycleId = null
+            key._probeInFlight = 0
+            key._probeStartedAt = null
+            key._manualSwitchPending = false
+            if (options.clearCredential === true) key.credentialInvalid = false
+            if (channel.keyFaultCycleId) channel.keyFaultCycleId = null
+            channel.allKeysUnavailableNotifiedAt = null
+            this.scheduleRuntimeStatePersist()
+        }
+        return this.getChannelKeyStatus(channel)
+    }
+
+    /**
+     * 手动切回到指定 Key：设为当前工作 Key 并进入受控恢复试用（不直接标记健康）。
+     * @param {string} channelId
+     * @param {string|number} keyIdOrIndex
+     * @returns {{ok: boolean, status?: Object, error?: string, message?: string}}
+     */
+    switchChannelKey(channelId, keyIdOrIndex) {
+        const channel = this.channels.get(channelId)
+        if (!channel) return { ok: false, error: 'channel-not-found', message: '渠道不存在' }
+        const index = this.findKeyIndex(channel, keyIdOrIndex)
+        if (index < 0) return { ok: false, error: 'key-not-found', message: 'Key 不存在' }
+        const key = channel.apiKeys[index]
+        if (key && typeof key === 'object') {
+            if (key.enabled === false) {
+                return { ok: false, error: 'key-manually-disabled', message: '手动禁用的 Key 不能切回，请先启用' }
+            }
+            if (key.credentialInvalid) {
+                return { ok: false, error: 'credential-invalid', message: '凭据待处理，请先修改凭据后再切回' }
+            }
+            channel.workingKeyId = key.id
+            // 手动切回不直接标记健康：统一进入受控恢复试用（half-open），下一次真实请求作为探测
+            key.circuitState = KeyCircuitState.HALF_OPEN
+            key.cooldownUntil = null
+            key._probeInFlight = 0
+            key._probeStartedAt = null
+            key._manualSwitchPending = true
+        } else {
+            return { ok: false, error: 'key-not-found', message: 'Key 不存在' }
+        }
+        this.scheduleRuntimeStatePersist()
+        return { ok: true, status: this.getChannelKeyStatus(channel) }
+    }
+
+    /**
+     * 记录一次 Key 成功：清除当前连续失败/熔断/冷却，保留历史 errorCount。
+     * @param {string} channelId
+     * @param {number} keyIndex
+     * @param {Object} [options]
+     * @param {string|null} [options.keyId=null]
+     * @returns {{recovered: boolean, keyId: string|null}|null}
+     */
+    reportKeySuccess(channelId, keyIndex, options = {}) {
+        const channel = this.channels.get(channelId)
+        if (!channel?.apiKeys) return null
+        let index = Number.isInteger(keyIndex) && keyIndex >= 0 ? keyIndex : -1
+        if (options.keyId) {
+            const byId = channel.apiKeys.findIndex(k => k && typeof k === 'object' && k.id === options.keyId)
+            if (byId >= 0) index = byId
+        }
+        const key = index >= 0 ? channel.apiKeys[index] : null
+        if (!key || typeof key !== 'object') return null
+        const wasFaulted =
+            key.circuitState === KeyCircuitState.HALF_OPEN ||
+            key.circuitState === KeyCircuitState.COOLING ||
+            (key.consecutiveFailures || 0) > 0 ||
+            key.credentialInvalid === true
+        this.releaseKeyProbeByKey(key)
+        key.consecutiveFailures = 0
+        key.circuitState = KeyCircuitState.NORMAL
+        key.cooldownUntil = null
+        key.cooldownLevel = 0
+        key.lastFailureAt = null
+        key.lastFailureType = null
+        key.faultCycleId = null
+        key.notifiedCycleId = null
+        key.credentialInvalid = false
+        key._probeInFlight = 0
+        key._probeStartedAt = null
+        key._manualSwitchPending = false
+        const policy = normalizeKeyRecoveryPolicy(channel.keyRecoveryPolicy)
+        if (
+            policy === KeyRecoveryPolicy.AUTO_FAILBACK ||
+            channel.strategy !== KeyStrategy.FAILOVER ||
+            !channel.workingKeyId ||
+            channel.workingKeyId === key.id
+        ) {
+            channel.workingKeyId = key.id
+        }
+        if (channel.keyFaultCycleId) channel.keyFaultCycleId = null
+        channel.allKeysUnavailableNotifiedAt = null
+        this.scheduleRuntimeStatePersist()
+        return { recovered: wasFaulted, keyId: key.id }
+    }
+
+    /**
+     * 故障切换通知去重：按渠道 + 原主 Key + 故障周期只允许一次。
+     * @param {string} channelId
+     * @param {string} keyId
+     * @param {string} cycleId
+     * @returns {boolean} true 表示本次可以发送
+     */
+    claimKeyFailoverNotification(channelId, keyId, cycleId) {
+        const now = Date.now()
+        for (const [key, at] of this.keyFailoverNotifyDedup) {
+            if (now - at > KEY_FAILOVER_NOTIFY_DEDUP_TTL) this.keyFailoverNotifyDedup.delete(key)
+        }
+        const dedupKey = `${channelId}:${keyId}:${cycleId}`
+        if (this.keyFailoverNotifyDedup.has(dedupKey)) return false
+        this.keyFailoverNotifyDedup.set(dedupKey, now)
+        return true
+    }
+
+    /**
+     * 原主 Key 故障退出正常候选且实际改用备用 Key 时，按故障周期私聊通知主人（异步，不阻塞选路）。
+     * @param {Object} channel
+     * @param {Object|null} primaryEntry
+     * @param {Object} selectedEntry
+     */
+    maybeNotifyKeyFailover(channel, primaryEntry, selectedEntry) {
+        try {
+            if (!primaryEntry || !selectedEntry) return
+            const primaryKey = primaryEntry.key
+            const selectedKey = selectedEntry.key
+            if (!primaryKey || typeof primaryKey !== 'object' || !selectedKey || typeof selectedKey !== 'object') return
+            if (primaryKey.id === selectedKey.id) return
+            if (!primaryKey.faultCycleId) return
+            const primaryFaulted =
+                primaryKey.circuitState === KeyCircuitState.COOLING ||
+                primaryKey.circuitState === KeyCircuitState.HALF_OPEN ||
+                primaryKey.credentialInvalid === true
+            if (!primaryFaulted) return
+            if (primaryKey.notifiedCycleId === primaryKey.faultCycleId) return
+            if (!errorNotifier.isKeyFailoverEnabled()) return
+            if (!this.claimKeyFailoverNotification(channel.id, primaryKey.id, primaryKey.faultCycleId)) return
+            primaryKey.notifiedCycleId = primaryKey.faultCycleId
+            this.scheduleRuntimeStatePersist()
+            const policy = normalizeKeyRecoveryPolicy(channel.keyRecoveryPolicy)
+            const payload = {
+                channelId: channel.id,
+                channelName: channel.name || channel.id,
+                primaryKeyName: this.getKeyDisplayName(channel, primaryKey, primaryEntry.index),
+                primaryKeyIndex: primaryEntry.index + 1,
+                backupKeyName: this.getKeyDisplayName(channel, selectedKey, selectedEntry.index),
+                backupKeyIndex: selectedEntry.index + 1,
+                consecutiveFailures: primaryKey.consecutiveFailures || 0,
+                errorCount: primaryKey.errorCount || 0,
+                failureType: normalizeFailureType(primaryKey.lastFailureType),
+                credentialInvalid: primaryKey.credentialInvalid === true,
+                policy,
+                nextRecoveryAt:
+                    primaryKey.circuitState === KeyCircuitState.COOLING ? primaryKey.cooldownUntil || null : null,
+                switchedAt: Date.now()
+            }
+            void errorNotifier.notifyKeyFailover(payload).catch(error => {
+                logger.warn(`[ChannelManager] 多 Key 故障通知发送失败: ${error?.message || 'unknown'}`)
+            })
+        } catch (error) {
+            logger.debug(`[ChannelManager] 多 Key 故障通知处理失败: ${error?.message || 'unknown'}`)
+        }
+    }
+
+    /**
+     * 所有 Key 均不可用时按渠道故障周期通知主人（异步，不阻塞回退）。
+     * @param {Object} channel
+     */
+    maybeNotifyAllKeysUnavailable(channel) {
+        try {
+            if (!channel || !Array.isArray(channel.apiKeys) || channel.apiKeys.length === 0) return
+            const status = this.getChannelKeyStatus(channel)
+            if (!status.allUnavailable) return
+            if (!errorNotifier.isKeyFailoverEnabled()) return
+            if (!channel.keyFaultCycleId) channel.keyFaultCycleId = generateFaultCycleId()
+            if (channel.allKeysUnavailableNotifiedAt) return
+            channel.allKeysUnavailableNotifiedAt = Date.now()
+            this.scheduleRuntimeStatePersist()
+            const payload = {
+                channelId: channel.id,
+                channelName: channel.name || channel.id,
+                policy: status.policy,
+                keyCount: channel.apiKeys.length,
+                nextRecoveryAt: status.nextRecoveryAt,
+                notifiedAt: Date.now()
+            }
+            void errorNotifier.notifyAllKeysUnavailable(payload).catch(error => {
+                logger.warn(`[ChannelManager] 无可用 Key 通知发送失败: ${error?.message || 'unknown'}`)
+            })
+        } catch (error) {
+            logger.debug(`[ChannelManager] 无可用 Key 通知处理失败: ${error?.message || 'unknown'}`)
+        }
+    }
+
+    /**
+     * 提取可持久化的 Key 运行时状态（剔除临时探测标记）。
+     * @param {Object|string} key
+     * @returns {Object|string}
+     */
+    serializeKeyForConfig(key) {
+        if (!key || typeof key !== 'object') return key
+        const { _probeInFlight, _probeStartedAt, _manualSwitchPending, ...rest } = key
+        return rest
+    }
+
+    /**
+     * 防抖持久化 Key 运行时状态：只更新配置中已存在的渠道，避免测试/临时渠道污染配置。
+     * @returns {void}
+     */
+    scheduleRuntimeStatePersist() {
+        if (this._runtimePersistTimer) return
+        this._runtimePersistTimer = setTimeout(() => {
+            this._runtimePersistTimer = null
+            try {
+                this.persistRuntimeKeyState()
+            } catch (error) {
+                logger.debug(`[ChannelManager] 持久化 Key 运行时状态失败: ${error?.message || 'unknown'}`)
+            }
+        }, 2000)
+        this._runtimePersistTimer.unref?.()
+    }
+
+    /**
+     * 把内存中的 Key 熔断状态/工作 Key/恢复策略写回配置（仅限配置里已登记的渠道）。
+     * @returns {void}
+     */
+    persistRuntimeKeyState() {
+        const configured = config.get('channels')
+        if (!Array.isArray(configured) || configured.length === 0) return
+        let changed = false
+        const next = configured.map(entry => {
+            const channel = this.channels.get(entry?.id)
+            if (!channel) return entry
+            const nextKeys = (channel.apiKeys || []).map(key => this.serializeKeyForConfig(key))
+            const prevKeys = Array.isArray(entry.apiKeys) ? entry.apiKeys : []
+            const policy = normalizeKeyRecoveryPolicy(channel.keyRecoveryPolicy)
+            const workingKeyId = channel.workingKeyId || null
+            const keysChanged = JSON.stringify(prevKeys) !== JSON.stringify(nextKeys)
+            const policyChanged = normalizeKeyRecoveryPolicy(entry.keyRecoveryPolicy) !== policy
+            const workingChanged = (entry.workingKeyId || null) !== workingKeyId
+            const faultCycleChanged = (entry.keyFaultCycleId || null) !== (channel.keyFaultCycleId || null)
+            const unavailableNotifiedChanged =
+                (entry.allKeysUnavailableNotifiedAt || null) !== (channel.allKeysUnavailableNotifiedAt || null)
+            if (!keysChanged && !policyChanged && !workingChanged && !faultCycleChanged && !unavailableNotifiedChanged)
+                return entry
+            changed = true
+            return {
+                ...entry,
+                apiKeys: nextKeys,
+                keyRecoveryPolicy: policy,
+                workingKeyId,
+                keyFaultCycleId: channel.keyFaultCycleId || null,
+                allKeysUnavailableNotifiedAt: channel.allKeysUnavailableNotifiedAt || null
             }
         })
+        if (changed) config.set('channels', next)
     }
 
     /**
@@ -677,6 +1850,11 @@ export class ChannelManager {
             advanced: this.normalizeAdvanced(channelData.advanced),
             apiKeys: this.normalizeApiKeys(channelData.apiKeys || []),
             strategy: channelData.strategy || KeyStrategy.ROUND_ROBIN,
+            // 恢复策略：默认自动回切（保持旧用户行为）
+            keyRecoveryPolicy: normalizeKeyRecoveryPolicy(channelData.keyRecoveryPolicy),
+            workingKeyId: null,
+            keyFaultCycleId: null,
+            allKeysUnavailableNotifiedAt: null,
             customHeaders: channelData.customHeaders || {},
             headersTemplate: channelData.headersTemplate || '',
             requestBodyTemplate: channelData.requestBodyTemplate || '',
@@ -779,6 +1957,7 @@ export class ChannelManager {
             'apiKey',
             'apiKeys',
             'strategy',
+            'keyRecoveryPolicy',
             'models',
             'priority',
             'enabled',
@@ -804,6 +1983,13 @@ export class ChannelManager {
             'chatPath', // 自定义对话路径
             'modelsPath' // 自定义模型列表路径
         ]
+        const previousLegacyKey = channel.apiKey
+        const previousKeySignature = (Array.isArray(channel.apiKeys) ? channel.apiKeys : [])
+            .map(item => (typeof item === 'string' ? item : item?.key))
+            .filter(Boolean)
+            .sort()
+            .join('\u0000')
+
         for (const field of allowedFields) {
             if (updates[field] !== undefined) {
                 // 处理baseUrls更新
@@ -844,6 +2030,12 @@ export class ChannelManager {
                     const normalized = normalizeNativeSearch(updates.nativeSearch)
                     if (normalized) channel.nativeSearch = normalized
                     else delete channel.nativeSearch
+                } else if (field === 'apiKeys') {
+                    // 按稳定 id / 凭据值迁移旧 Key 的故障状态；重排不串位，凭据变化自动重置该 Key 状态
+                    const previousKeys = Array.isArray(channel.apiKeys) ? channel.apiKeys : []
+                    channel.apiKeys = this.normalizeApiKeys(updates.apiKeys, previousKeys)
+                } else if (field === 'keyRecoveryPolicy') {
+                    channel.keyRecoveryPolicy = normalizeKeyRecoveryPolicy(updates.keyRecoveryPolicy)
                 } else {
                     channel[field] = updates[field]
                 }
@@ -866,11 +2058,36 @@ export class ChannelManager {
             }
         }
 
+        // 工作 Key 被删除/改写后清空，等待下一次选路按策略重建
+        if (channel.workingKeyId) {
+            const workingKey = (channel.apiKeys || []).find(
+                k => k && typeof k === 'object' && k.id === channel.workingKeyId
+            )
+            if (!workingKey) channel.workingKeyId = null
+        }
+
+        const nextKeySignature = (Array.isArray(channel.apiKeys) ? channel.apiKeys : [])
+            .map(item => (typeof item === 'string' ? item : item?.key))
+            .filter(Boolean)
+            .sort()
+            .join('\u0000')
+        const credentialChanged =
+            (updates.apiKey !== undefined && updates.apiKey !== previousLegacyKey) ||
+            (updates.apiKeys !== undefined && nextKeySignature !== previousKeySignature)
+
         // 如果凭据或适配器类型变更，清除模型缓存
         if (updates.apiKey || updates.baseUrl || updates.baseUrls || updates.apiKeys || updates.adapterType) {
             channel.modelsCached = false
             channel.status = ChannelStatus.IDLE
             await redisClient.del(`models:${id}`)
+        }
+
+        // 凭据变更后清除渠道级错误冷却，允许立即重试（Key 级状态由 normalizeApiKeys 按凭据变化重置）
+        if (credentialChanged) {
+            channel.errorCount = 0
+            channel.lastErrorTime = null
+            channel.lastErrorType = null
+            channel.lastErrorMessage = null
         }
 
         this.channels.set(id, channel)
@@ -1053,100 +2270,71 @@ export class ChannelManager {
      */
     getChannelKey(channel, options = {}) {
         const { recordUsage = true } = options
+        const strategy = channel?.strategy || KeyStrategy.ROUND_ROBIN
 
-        // 旧版/单个key
-        if (!channel.apiKeys || channel.apiKeys.length === 0) {
-            return { key: channel.apiKey, keyIndex: -1, keyObj: null }
+        // 旧版/单个key渠道：仍使用 channel.apiKey
+        if (!channel || !channel.apiKeys || channel.apiKeys.length === 0) {
+            return {
+                key: channel?.apiKey || null,
+                keyIndex: -1,
+                keyObj: null,
+                keyName: null,
+                keyId: null,
+                strategy,
+                selectionReason: channel?.apiKey ? 'single-key' : 'no-key',
+                probe: false
+            }
         }
 
-        const activeKeys = channel.apiKeys.filter(k => {
-            if (typeof k === 'string') return true
-            return k.enabled !== false && (k.errorCount || 0) < 10 // 错误超过10次自动禁用
-        })
-
-        if (activeKeys.length === 0) {
-            return { key: channel.apiKey, keyIndex: -1, keyObj: null }
+        const cfg = this.getKeyCircuitConfig()
+        const now = Date.now()
+        // 预览/测试选 Key 不占用恢复试用名额；真实业务请求占用并受单飞限制
+        const selected = this.selectKeyCandidate(channel, now, cfg, { skipProbeAcquire: !recordUsage })
+        if (!selected) {
+            // 所有 Key 不可用：绝不隐式退回旧 channel.apiKey，交给上层换渠道/备用模型或返回暂时不可用
+            this.maybeNotifyAllKeysUnavailable(channel)
+            return {
+                key: null,
+                keyIndex: -1,
+                keyObj: null,
+                keyName: null,
+                keyId: null,
+                strategy,
+                selectionReason: 'all-unavailable',
+                probe: false,
+                unavailable: true
+            }
         }
 
-        let selectedIndex = 0
-        let selectedKey = null
-        const strategy = channel.strategy || KeyStrategy.ROUND_ROBIN
+        const keyValue = typeof selected.key === 'string' ? selected.key : selected.key.key
+        const keyObj = selected.key && typeof selected.key === 'object' ? selected.key : null
+        const keyDisplay = this.getKeyDisplayName(channel, selected.key, selected.index)
+        this.recordSelectedKey(channel, selected.index, selected.key, recordUsage)
 
-        switch (strategy) {
-            case KeyStrategy.RANDOM:
-                selectedIndex = Math.floor(Math.random() * activeKeys.length)
-                break
-
-            case KeyStrategy.WEIGHTED:
-                // 根据权重随机选择
-                const totalWeight = activeKeys.reduce((sum, k) => sum + (k.weight || 100), 0)
-                let random = Math.random() * totalWeight
-                for (let i = 0; i < activeKeys.length; i++) {
-                    random -= activeKeys[i].weight || 100
-                    if (random <= 0) {
-                        selectedIndex = i
-                        break
-                    }
-                }
-                break
-
-            case KeyStrategy.LEAST_USED:
-                // 选择使用次数最少的
-                let minUsage = Infinity
-                for (let i = 0; i < activeKeys.length; i++) {
-                    const usage = activeKeys[i].usageCount || 0
-                    if (usage < minUsage) {
-                        minUsage = usage
-                        selectedIndex = i
-                    }
-                }
-                break
-
-            case KeyStrategy.FAILOVER:
-                // 按顺序选择第一个可用的
-                for (let i = 0; i < activeKeys.length; i++) {
-                    const k = activeKeys[i]
-                    if (!k.lastError || Date.now() - k.lastError > 5 * 60 * 1000) {
-                        selectedIndex = i
-                        break
-                    }
-                }
-                break
-
-            case KeyStrategy.ROUND_ROBIN:
-            default:
-                // 轮询
-                let index = channel.keyIndex || 0
-                if (index >= activeKeys.length) index = 0
-                selectedIndex = index
-                channel.keyIndex = (index + 1) % activeKeys.length
-                break
+        // 原主 Key 达到故障阈值退出候选且实际改用备用 Key 时，按故障周期通知主人
+        if (selected.selectionReason === 'failover') {
+            const primaryEntry = this.getPrimaryKeyEntry(channel)
+            this.maybeNotifyKeyFailover(channel, primaryEntry, selected)
         }
 
-        selectedKey = activeKeys[selectedIndex]
-        const keyValue = typeof selectedKey === 'string' ? selectedKey : selectedKey.key
-        const keyName = typeof selectedKey === 'object' ? selectedKey.name : null
-
-        // 在原始apiKeys数组中找到真实索引
-        const originalIndex = channel.apiKeys.findIndex(
-            k => (typeof k === 'string' && k === keyValue) || (typeof k === 'object' && k.key === keyValue)
-        )
-
-        const keyDisplay = keyName || `Key#${originalIndex + 1}`
-        this.recordSelectedKey(channel, originalIndex, selectedKey, recordUsage)
         const keyPreview = keyValue ? `${keyValue.slice(0, 8)}...${keyValue.slice(-4)}` : 'N/A'
-        if (channel.apiKeys && channel.apiKeys.length > 1) {
-            logger.info(`[ChannelManager] 使用 ${channel.name} 的 ${keyDisplay} (${keyPreview}), 策略: ${strategy}`)
+        if (channel.apiKeys.length > 1) {
+            logger.info(
+                `[ChannelManager] 使用 ${channel.name} 的 ${keyDisplay} (${keyPreview}), 策略: ${strategy}, 选择: ${selected.selectionReason}`
+            )
         } else {
             logger.debug(`[ChannelManager] 使用 ${channel.name} 的 ${keyDisplay} (${keyPreview})`)
         }
 
         return {
             key: keyValue,
-            keyIndex: originalIndex, // 返回原始数组中的索引
-            keyObj: selectedKey,
+            keyIndex: selected.index, // 返回原始数组中的索引
+            keyObj: selected.key,
             keyName: keyDisplay, // 返回key名称
-            strategy // 返回使用的策略
+            keyId: keyObj?.id || null,
+            strategy, // 返回使用的策略
+            selectionReason: selected.selectionReason,
+            probe: selected.probe
         }
     }
 
@@ -1158,35 +2346,134 @@ export class ChannelManager {
      * @param {boolean} [recordUsage=true] - 是否累加使用次数
      */
     recordSelectedKey(channel, keyIndex, key = channel.apiKeys?.[keyIndex], recordUsage = true) {
-        if (recordUsage && typeof key === 'object') {
+        if (!channel) return
+        if (recordUsage && key && typeof key === 'object') {
             key.usageCount = (key.usageCount || 0) + 1
             key.lastUsed = Date.now()
         }
+        const keyObj = key && typeof key === 'object' ? key : null
+        // 记录当前工作 Key（多 Key 面板展示与保持备用策略粘滞依据）
+        if (recordUsage && keyObj?.id) {
+            channel.workingKeyId = keyObj.id
+        }
         channel.lastUsedKey = {
             keyIndex,
-            keyName: key?.name || `Key#${keyIndex + 1}`,
+            keyId: keyObj?.id || null,
+            keyName: keyObj?.name || (keyIndex >= 0 ? `Key#${keyIndex + 1}` : null),
             strategy: channel.strategy || KeyStrategy.ROUND_ROBIN
         }
     }
 
     /**
-     * 报告APIKey错误
+     * 报告APIKey错误，并按错误原因更新临时熔断状态。
+     *
+     * 兼容旧调用签名 reportKeyError(channelId, keyIndex)；新调用可传 options 提供错误分类信息。
+     * 历史累计 errorCount 始终累加，当前连续失败 consecutiveFailures 仅在可恢复故障时累加；
+     * 400 参数错误/模型不兼容/用户取消/本地异常不改变 Key 健康。
+     *
      * @param {string} channelId
-     * @param {number} keyIndex
+     * @param {number} keyIndex - apiKeys 中的索引
+     * @param {Object} [options]
+     * @param {string} [options.errorType='unknown'] - 错误分类（timeout/network/server/quota/auth/client/...）
+     * @param {string} [options.errorMessage=''] - 错误消息（仅用于安全分类，不落盘）
+     * @param {number} [options.statusCode=0] - HTTP 状态码
+     * @param {number} [options.retryAfterMs=0] - 上游 Retry-After 毫秒数
+     * @param {string|null} [options.keyId=null] - Key 稳定 id（优先于索引定位）
+     * @returns {{counted: boolean, kind: string, credential: boolean, state?: string, cooldownUntil?: number|null, keyId?: string|null}|null}
      */
-    reportKeyError(channelId, keyIndex) {
+    reportKeyError(channelId, keyIndex, options = {}) {
         const channel = this.channels.get(channelId)
-        if (!channel || keyIndex < 0 || !channel.apiKeys?.[keyIndex]) return
+        if (!channel) return null
+        let index = Number.isInteger(keyIndex) && keyIndex >= 0 ? keyIndex : -1
+        if (options.keyId) {
+            const byId = this.findKeyIndex(channel, options.keyId)
+            if (byId >= 0) index = byId
+        }
+        if (index < 0 || !channel.apiKeys?.[index]) return null
+        const keyObj = channel.apiKeys[index]
+        if (!keyObj || typeof keyObj !== 'object') return null
 
-        const keyObj = channel.apiKeys[keyIndex]
-        if (typeof keyObj === 'object') {
-            keyObj.errorCount = (keyObj.errorCount || 0) + 1
-            keyObj.lastError = Date.now()
+        const cfg = this.getKeyCircuitConfig()
+        const now = Date.now()
+        const classification = this.classifyKeyFailure(
+            options.errorType || 'unknown',
+            options.errorMessage || '',
+            options.statusCode || 0,
+            options.retryAfterMs || 0
+        )
+
+        // 历史累计错误次数（面板统计）始终递增
+        keyObj.errorCount = (keyObj.errorCount || 0) + 1
+        keyObj.lastError = now
+        // 无论是否计入健康失败，都释放本次占用的恢复试用名额，避免单飞名额泄漏
+        this.releaseKeyProbeByKey(keyObj)
+
+        // 用户取消/参数错误/模型不兼容等不计入 Key 健康失败
+        if (!classification.counts) {
+            return {
+                counted: false,
+                kind: classification.kind,
+                credential: false,
+                state: keyObj.circuitState || KeyCircuitState.NORMAL,
+                keyId: keyObj.id || null
+            }
+        }
+
+        keyObj.consecutiveFailures = (keyObj.consecutiveFailures || 0) + 1
+        keyObj.lastFailureAt = now
+        keyObj.lastFailureType = normalizeFailureType(classification.kind)
+
+        // 凭据无效：标记待人工处理，不自动恢复；修改凭据后状态自动清除
+        if (classification.credential) {
+            keyObj.credentialInvalid = true
+            keyObj.circuitState = KeyCircuitState.COOLING
+            keyObj.cooldownUntil = null
+            keyObj._probeInFlight = 0
+            keyObj._probeStartedAt = null
+            keyObj._manualSwitchPending = false
+            if (!keyObj.faultCycleId) keyObj.faultCycleId = generateFaultCycleId()
+            this.scheduleRuntimeStatePersist()
+            return {
+                counted: true,
+                kind: classification.kind,
+                credential: true,
+                state: keyObj.circuitState,
+                cooldownUntil: null,
+                keyId: keyObj.id || null
+            }
+        }
+
+        // 限流/额度耗尽按单次触发冷却（尊重 Retry-After/额度重置时间）；普通临时故障达到阈值才冷却
+        const threshold =
+            classification.kind === 'quota' || classification.kind === 'quota-exhausted'
+                ? 1
+                : Math.max(1, cfg.failureThreshold)
+        const wasHalfOpen = keyObj.circuitState === KeyCircuitState.HALF_OPEN
+
+        if (wasHalfOpen || keyObj.consecutiveFailures >= threshold) {
+            keyObj.cooldownLevel = Math.min(20, (keyObj.cooldownLevel || 0) + 1)
+            const cooldownMs = this.computeKeyCooldownMs(keyObj.cooldownLevel, classification, cfg)
+            keyObj.circuitState = KeyCircuitState.COOLING
+            keyObj.cooldownUntil = now + (cooldownMs || cfg.initialCooldownMs)
+            keyObj._probeInFlight = 0
+            keyObj._probeStartedAt = null
+            keyObj._manualSwitchPending = false
+            if (!keyObj.faultCycleId) keyObj.faultCycleId = generateFaultCycleId()
+        }
+
+        this.scheduleRuntimeStatePersist()
+        return {
+            counted: true,
+            kind: classification.kind,
+            credential: false,
+            state: keyObj.circuitState || KeyCircuitState.NORMAL,
+            cooldownUntil: keyObj.cooldownUntil || null,
+            keyId: keyObj.id || null
         }
     }
 
     /**
-     * 重置APIKey错误计数
+     * 重置APIKey错误计数与临时熔断状态（保留手动禁用与凭据待处理标记）。
      * @param {string} channelId
      * @param {number} keyIndex - -1表示重置所有
      */
@@ -1194,17 +2481,29 @@ export class ChannelManager {
         const channel = this.channels.get(channelId)
         if (!channel || !channel.apiKeys) return
 
-        if (keyIndex === -1) {
-            channel.apiKeys.forEach(k => {
-                if (typeof k === 'object') {
-                    k.errorCount = 0
-                    k.lastError = null
-                }
-            })
-        } else if (channel.apiKeys[keyIndex] && typeof channel.apiKeys[keyIndex] === 'object') {
-            channel.apiKeys[keyIndex].errorCount = 0
-            channel.apiKeys[keyIndex].lastError = null
+        const resetOne = k => {
+            if (!k || typeof k !== 'object') return
+            k.errorCount = 0
+            k.lastError = null
+            k.consecutiveFailures = 0
+            k.circuitState = k.credentialInvalid ? KeyCircuitState.COOLING : KeyCircuitState.NORMAL
+            k.cooldownUntil = null
+            k.cooldownLevel = 0
+            k.lastFailureAt = null
+            k.lastFailureType = null
+            k.faultCycleId = null
+            k.notifiedCycleId = null
+            k._probeInFlight = 0
+            k._probeStartedAt = null
+            k._manualSwitchPending = false
         }
+
+        if (keyIndex === -1) {
+            channel.apiKeys.forEach(resetOne)
+        } else if (channel.apiKeys[keyIndex]) {
+            resetOne(channel.apiKeys[keyIndex])
+        }
+        this.scheduleRuntimeStatePersist()
     }
 
     /**
@@ -1215,22 +2514,39 @@ export class ChannelManager {
     getKeyStats(channelId) {
         const channel = this.channels.get(channelId)
         if (!channel || !channel.apiKeys) return []
+        const status = this.getChannelKeyStatus(channel)
+        const statusByIndex = new Map(status.keys.map(item => [item.index, item]))
 
-        return channel.apiKeys.map((k, i) => ({
-            index: i,
-            name: k.name || `Key ${i + 1}`,
-            enabled: typeof k === 'string' ? true : k.enabled !== false,
-            weight: k.weight || 100,
-            usageCount: k.usageCount || 0,
-            errorCount: k.errorCount || 0,
-            lastUsed: k.lastUsed,
-            lastError: k.lastError,
-            // 隐藏key的大部分内容
-            keyPreview:
-                typeof k === 'string'
-                    ? `${k.substring(0, 8)}...${k.slice(-4)}`
-                    : `${k.key.substring(0, 8)}...${k.key.slice(-4)}`
-        }))
+        return channel.apiKeys.map((k, i) => {
+            const keyObj = typeof k === 'string' ? null : k
+            const runtime = statusByIndex.get(i) || {}
+            const keyValue = typeof k === 'string' ? k : k.key
+            return {
+                index: i,
+                id: keyObj?.id || null,
+                name: k.name || `Key ${i + 1}`,
+                enabled: typeof k === 'string' ? true : k.enabled !== false,
+                weight: k.weight || 100,
+                usageCount: k.usageCount || 0,
+                errorCount: k.errorCount || 0,
+                lastUsed: k.lastUsed,
+                lastError: k.lastError,
+                consecutiveFailures: keyObj?.consecutiveFailures || 0,
+                circuitState: keyObj?.circuitState || KeyCircuitState.NORMAL,
+                cooldownUntil: keyObj?.cooldownUntil || null,
+                cooldownLevel: keyObj?.cooldownLevel || 0,
+                lastFailureAt: keyObj?.lastFailureAt || null,
+                lastFailureType: normalizeFailureType(keyObj?.lastFailureType),
+                credentialInvalid: keyObj?.credentialInvalid === true,
+                isWorking: runtime.isWorking === true,
+                isPrimary: runtime.isPrimary === true,
+                // 隐藏key的大部分内容
+                keyPreview:
+                    typeof k === 'string'
+                        ? `${k.substring(0, 8)}...${k.slice(-4)}`
+                        : `${String(keyValue || '').substring(0, 8)}...${String(keyValue || '').slice(-4)}`
+            }
+        })
     }
 
     /**
@@ -1557,13 +2873,17 @@ export class ChannelManager {
      * Only for memory route availability/bootstrap; actual sends use getChannelKey.
      */
     peekUsableChannelKey(channel) {
-        if (channel?.enabled === false || channel?.status === ChannelStatus.DISABLED) return undefined
-        const active = channel?.apiKeys?.filter(
-            k => typeof k === 'string' || (k && k.enabled !== false && (k.errorCount || 0) < 10)
-        )
-        if (!active?.length) return channel?.apiKey
-        const usable = active.find(k => (typeof k === 'string' ? k : k.key))
-        return typeof usable === 'string' ? usable : usable?.key
+        if (!channel || channel.enabled === false || channel.status === ChannelStatus.DISABLED) return undefined
+        if (!Array.isArray(channel.apiKeys) || channel.apiKeys.length === 0) return channel.apiKey
+        const cfg = this.getKeyCircuitConfig()
+        const now = Date.now()
+        for (const key of channel.apiKeys) {
+            if (!this.isKeyEligible(key, now, cfg)) continue
+            const value = typeof key === 'string' ? key : key?.key
+            if (value) return value
+        }
+        // 全部 Key 冷却/待处理/禁用：绝不回退旧 channel.apiKey
+        return undefined
     }
 
     /**
@@ -1576,6 +2896,8 @@ export class ChannelManager {
     getBestChannel(model, options = {}) {
         const { ignoreErrorCooldown = false, requireUsableKey = false } = options
         const strategy = config.get('loadBalancing.strategy') || 'priority'
+        const cfg = this.getKeyCircuitConfig()
+        const now = Date.now()
         const allChannels = Array.from(this.channels.values()).filter(
             channel => !requireUsableKey || this.peekUsableChannelKey(channel)
         )
@@ -1584,42 +2906,40 @@ export class ChannelManager {
             const isEnabled = ch.enabled !== false
             return hasModel && isEnabled
         })
-        const modelChannelsCount = modelChannels.length
+        // Key 可恢复时不被渠道旧 error/quota 状态永久挡住；手动禁用渠道与无可用 Key 的渠道不参与
         let candidates = modelChannels.filter(ch => {
-            const notError = ch.status !== 'error'
-            if (!notError) {
-                logger.debug(`[ChannelManager] 渠道 ${ch.id} 被过滤: status=${ch.status}`)
+            if (ch.status === ChannelStatus.DISABLED) {
+                logger.debug(`[ChannelManager] 渠道 ${ch.id} 被过滤: status=disabled`)
+                return false
             }
-            return notError
-        })
-        const now = Date.now()
-        if (!ignoreErrorCooldown) {
-            candidates = candidates.filter(ch => {
-                const errorCount = ch.errorCount || 0
-                let cooldownMs = 0
-                if (errorCount === 1)
-                    cooldownMs = 30 * 1000 // 30秒
-                else if (errorCount === 2)
-                    cooldownMs = 60 * 1000 // 1分钟
-                else if (errorCount >= 3) cooldownMs = 5 * 60 * 1000 // 5分钟
-
-                if (ch.lastErrorTime && cooldownMs > 0 && now - ch.lastErrorTime < cooldownMs) {
-                    logger.debug(
-                        `[ChannelManager] 渠道 ${ch.id} 在冷却中: 错误${errorCount}次, 剩余${Math.ceil((cooldownMs - (now - ch.lastErrorTime)) / 1000)}秒`
-                    )
+            const hasMultiKey = Array.isArray(ch.apiKeys) && ch.apiKeys.length > 1
+            if (hasMultiKey) {
+                // 多 Key 渠道由 Key 级熔断决定；全部 Key 冷却/待处理时排除，不回退旧 channel.apiKey
+                return this.hasUsableKey(ch, now, cfg)
+            }
+            if (Array.isArray(ch.apiKeys) && ch.apiKeys.length === 1) {
+                if (!this.hasUsableKey(ch, now, cfg)) return false
+            } else if (!ch.apiKey) {
+                return false
+            }
+            if (ignoreErrorCooldown) return true
+            // 单 Key 渠道保留渠道级冷却，但冷却到期后可恢复，不因旧 error 状态被永久排除
+            if (ch.status === ChannelStatus.QUOTA_EXCEEDED) {
+                const lastErrorTime = Number(ch.lastErrorTime) || 0
+                if (lastErrorTime && now - lastErrorTime < cfg.quotaCooldownMs) {
+                    logger.debug(`[ChannelManager] 渠道 ${ch.id} 被过滤: 额度冷却中`)
                     return false
                 }
                 return true
-            })
-            if (candidates.length === 0 && modelChannelsCount > 0) {
-                candidates = allChannels.filter(ch => {
-                    const hasModel = ch.models?.includes(model) || ch.models?.includes('*')
-                    const isEnabled = ch.enabled !== false
-                    const notDisabled = ch.status !== ChannelStatus.DISABLED
-                    return hasModel && isEnabled && notDisabled
-                })
             }
-        }
+            if (!this.isChannelErrorCooldownActive(ch, now)) return true
+            const errorCount = ch.errorCount || 0
+            const cooldownMs = this.getChannelErrorCooldownMs(ch)
+            logger.debug(
+                `[ChannelManager] 渠道 ${ch.id} 在冷却中: 错误${errorCount}次, 剩余${Math.ceil((cooldownMs - (now - (ch.lastErrorTime || now))) / 1000)}秒`
+            )
+            return false
+        })
         candidates = candidates.filter(ch => {
             if (ch.quota && ch.usage && ch.quota.daily > 0) {
                 const today = new Date().toISOString().split('T')[0]
@@ -1632,9 +2952,6 @@ export class ChannelManager {
             }
             return true
         })
-        if (candidates.length === 0 && modelChannelsCount > 0) {
-            candidates = modelChannels.filter(ch => ch.status !== ChannelStatus.DISABLED)
-        }
 
         if (candidates.length === 0) return null
 
@@ -1971,14 +3288,28 @@ export class ChannelManager {
         const channel = this.channels.get(channelId)
         if (!channel) return
 
-        const { keyIndex = -1, errorType = 'unknown', errorMessage = '', isRetry = false } = options
+        const {
+            keyIndex = -1,
+            keyId = null,
+            errorType = 'unknown',
+            errorMessage = '',
+            isRetry = false,
+            statusCode = 0,
+            retryAfterMs = 0
+        } = options
 
         channel.lastErrorType = errorType
         channel.lastErrorMessage = errorMessage
 
-        // 如果指定了key索引，记录key级别的错误
-        if (keyIndex >= 0) {
-            this.reportKeyError(channelId, keyIndex)
+        // 如果指定了key索引/稳定 id，记录key级别的错误并更新临时熔断状态
+        if (keyIndex >= 0 || keyId) {
+            this.reportKeyError(channelId, keyIndex, {
+                errorType,
+                errorMessage,
+                statusCode,
+                retryAfterMs,
+                keyId
+            })
         }
 
         // 重试请求不增加渠道级别的错误计数
@@ -1987,21 +3318,33 @@ export class ChannelManager {
             channel.errorCount = (channel.errorCount || 0) + 1
         }
 
-        // 根据错误类型决定渠道状态
-        if (errorType === 'auth') {
-            // 认证错误，5次后标记为error
+        // 与选路口径一致：只有两把及以上 Key 才由 Key 级熔断完全接管；单 Key（含 apiKeys 仅一把）保留渠道级冷却
+        const hasMultiKey = Array.isArray(channel.apiKeys) && channel.apiKeys.length > 1
+        if (hasMultiKey) {
+            /*
+             * 多 Key 渠道的可用性由 Key 级熔断状态决定：旧渠道级 error/quota 状态不能永久挡住
+             * 仍可恢复的 Key，因此这里不把渠道整体标记为 ERROR/QUOTA_EXCEEDED。
+             */
+            if (channel.status === ChannelStatus.ERROR || channel.status === ChannelStatus.QUOTA_EXCEEDED) {
+                channel.status = ChannelStatus.IDLE
+            }
+            if (!this.hasUsableKey(channel)) {
+                this.maybeNotifyAllKeysUnavailable(channel)
+            }
+        } else if (errorType === 'auth') {
+            // 单 Key 渠道：认证错误，5次后标记为error（冷却到期后仍可按冷却恢复）
             if (channel.errorCount >= 5) {
                 channel.status = ChannelStatus.ERROR
-                logger.warn(`[ChannelManager] 渠道 ${channel.name} 认证错误次数过多，已禁用`)
+                logger.warn(`[ChannelManager] 渠道 ${channel.name} 认证错误次数过多，已标记异常`)
             }
         } else if (errorType === 'quota') {
-            // 配额超限
+            // 单 Key 渠道：配额超限
             channel.status = ChannelStatus.QUOTA_EXCEEDED
             logger.warn(`[ChannelManager] 渠道 ${channel.name} 配额超限`)
         } else if (channel.errorCount >= 10) {
-            // 非认证错误需要更多次数才禁用
+            // 单 Key 渠道：非认证错误需要更多次数才标记异常
             channel.status = ChannelStatus.ERROR
-            logger.warn(`[ChannelManager] 渠道 ${channel.name} 错误次数过多(${channel.errorCount})，已禁用`)
+            logger.warn(`[ChannelManager] 渠道 ${channel.name} 错误次数过多(${channel.errorCount})，已标记异常`)
         }
 
         logger.debug(`[ChannelManager] 渠道 ${channel.name} 错误: ${errorType}, 累计${channel.errorCount}次`)
@@ -2024,8 +3367,8 @@ export class ChannelManager {
             logger.debug(`[ChannelManager] 渠道 ${channel.name} 请求成功，重置错误计数`)
         }
 
-        // 如果之前是error状态，恢复为idle
-        if (channel.status === ChannelStatus.ERROR) {
+        // 如果之前是 error/quota 状态，恢复为 idle
+        if (channel.status === ChannelStatus.ERROR || channel.status === ChannelStatus.QUOTA_EXCEEDED) {
             channel.status = ChannelStatus.IDLE
             logger.info(`[ChannelManager] 渠道 ${channel.name} 恢复正常`)
         }
@@ -2043,7 +3386,7 @@ export class ChannelManager {
         channel.lastErrorTime = null
         channel.lastErrorType = null
         channel.lastErrorMessage = null
-        if (channel.status === ChannelStatus.ERROR) {
+        if (channel.status === ChannelStatus.ERROR || channel.status === ChannelStatus.QUOTA_EXCEEDED) {
             channel.status = ChannelStatus.IDLE
         }
     }
@@ -2059,6 +3402,7 @@ export class ChannelManager {
     getAvailableChannels(model, options = {}) {
         const { excludeChannelId = null, includeErrorChannels = false } = options
         const now = Date.now()
+        const cfg = this.getKeyCircuitConfig()
 
         let candidates = Array.from(this.channels.values()).filter(ch => {
             // 基础过滤
@@ -2069,21 +3413,24 @@ export class ChannelManager {
             const hasModel = ch.models?.includes(model) || ch.models?.includes('*')
             if (!hasModel) return false
 
-            // 状态检查
-            if (!includeErrorChannels && ch.status === ChannelStatus.ERROR) return false
-            if (ch.status === ChannelStatus.QUOTA_EXCEEDED) return false
+            const hasMultiKey = Array.isArray(ch.apiKeys) && ch.apiKeys.length > 1
+            if (hasMultiKey) {
+                // 多 Key 渠道：只要还有可用/可恢复的 Key 就保留，旧渠道级 error/quota 不永久挡住
+                if (!this.hasUsableKey(ch, now, cfg)) return false
+                return true
+            }
 
-            // 错误冷却检查（动态冷却时间）
-            const errorCount = ch.errorCount || 0
-            let cooldownMs = 0
-            if (errorCount === 1) cooldownMs = 30 * 1000
-            else if (errorCount === 2) cooldownMs = 60 * 1000
-            else if (errorCount >= 3) cooldownMs = 5 * 60 * 1000
-
-            if (ch.lastErrorTime && cooldownMs > 0 && now - ch.lastErrorTime < cooldownMs) {
-                // 但如果有多个key，可能还有可用的
-                const availableKeys = this.getAvailableKeysCount(ch)
-                if (availableKeys === 0) return false
+            // 单 Key 渠道（apiKeys 列表仅一把或旧版 apiKey）：Key 可用性 + 渠道级冷却（冷却到期后允许恢复）
+            if (Array.isArray(ch.apiKeys) && ch.apiKeys.length === 1) {
+                if (!this.hasUsableKey(ch, now, cfg)) return false
+            } else if (!ch.apiKey) {
+                return false
+            }
+            if (ch.status === ChannelStatus.QUOTA_EXCEEDED) {
+                const lastErrorTime = Number(ch.lastErrorTime) || 0
+                if (lastErrorTime && now - lastErrorTime < cfg.quotaCooldownMs) return false
+            } else if (!includeErrorChannels && this.isChannelErrorCooldownActive(ch, now)) {
+                return false
             }
 
             return true
@@ -2098,19 +3445,17 @@ export class ChannelManager {
     }
 
     /**
-     * 获取渠道中可用的APIKey数量
+     * 获取渠道中可用的APIKey数量（启用、凭据可用且未处于未到期冷却）
      * @param {Object} channel
      * @returns {number}
      */
     getAvailableKeysCount(channel) {
-        if (!channel.apiKeys || channel.apiKeys.length === 0) {
-            return channel.apiKey ? 1 : 0
+        if (!channel || !channel.apiKeys || channel.apiKeys.length === 0) {
+            return channel?.apiKey ? 1 : 0
         }
-
-        return channel.apiKeys.filter(k => {
-            if (typeof k === 'string') return true
-            return k.enabled !== false && (k.errorCount || 0) < 10
-        }).length
+        const cfg = this.getKeyCircuitConfig()
+        const now = Date.now()
+        return channel.apiKeys.filter(key => this.isKeyEligible(key, now, cfg)).length
     }
 
     /**
@@ -2118,7 +3463,7 @@ export class ChannelManager {
      * @param {string} channelId
      * @param {number} currentKeyIndex - 当前失败的key索引
      * @param {Set<number>} [excludeKeyIndexes] - 本次请求中已尝试过的key索引集合，避免在少数几个key之间来回循环重复计费
-     * @returns {{ key: string, keyIndex: number, keyObj: Object } | null}
+     * @returns {{ key: string, keyIndex: number, keyObj: Object, selectionReason?: string } | null}
      */
     getNextAvailableKey(channelId, currentKeyIndex, excludeKeyIndexes = null) {
         const channel = this.channels.get(channelId)
@@ -2126,34 +3471,56 @@ export class ChannelManager {
             return null
         }
 
-        const activeKeys = channel.apiKeys
-            .map((k, i) => ({ key: k, index: i }))
-            .filter(({ key, index }) => {
-                if (index === currentKeyIndex) return false // 排除当前失败的key
-                if (excludeKeyIndexes && excludeKeyIndexes.has(index)) return false // 排除本次请求已试过的key
-                if (typeof key === 'string') return true
-                return key.enabled !== false && (key.errorCount || 0) < 10
-            })
+        const cfg = this.getKeyCircuitConfig()
+        const now = Date.now()
+        const activeKeys = []
+        channel.apiKeys.forEach((key, index) => {
+            if (index === currentKeyIndex) return // 排除当前失败的key
+            if (excludeKeyIndexes && excludeKeyIndexes.has(index)) return // 排除本次请求已试过的key
+            const availability = this.getKeyAvailability(key, now, cfg)
+            if (!availability.available) return
+            activeKeys.push({ key, index, availability })
+        })
 
         if (activeKeys.length === 0) return null
 
-        // 选择错误次数最少的key
+        // 优先选择当前连续失败次数最少的key（避免再次选中正在恢复的故障 Key）
         activeKeys.sort((a, b) => {
+            const failA = typeof a.key === 'object' ? a.key.consecutiveFailures || 0 : 0
+            const failB = typeof b.key === 'object' ? b.key.consecutiveFailures || 0 : 0
+            if (failA !== failB) return failA - failB
             const errA = typeof a.key === 'object' ? a.key.errorCount || 0 : 0
             const errB = typeof b.key === 'object' ? b.key.errorCount || 0 : 0
             return errA - errB
         })
 
-        const selected = activeKeys[0]
-        const keyValue = typeof selected.key === 'string' ? selected.key : selected.key.key
-
-        logger.info(`[ChannelManager] 渠道 ${channel.name} 切换到备用Key #${selected.index + 1}`)
-
-        return {
-            key: keyValue,
-            keyIndex: selected.index,
-            keyObj: selected.key
+        for (const candidate of activeKeys) {
+            const permit = this.acquireKeyProbe(candidate.key, cfg, now)
+            if (!permit.ok) continue
+            const keyValue = typeof candidate.key === 'string' ? candidate.key : candidate.key.key
+            const keyName = this.getKeyDisplayName(channel, candidate.key, candidate.index)
+            const selectionReason = permit.probe ? 'probe' : 'failover'
+            logger.info(
+                `[ChannelManager] 渠道 ${channel.name} 切换到备用Key ${keyName} (#${candidate.index + 1})${permit.probe ? '（恢复试用）' : ''}`
+            )
+            if (selectionReason === 'failover') {
+                const primaryEntry = this.getPrimaryKeyEntry(channel)
+                this.maybeNotifyKeyFailover(channel, primaryEntry, {
+                    key: candidate.key,
+                    index: candidate.index
+                })
+            }
+            return {
+                key: keyValue,
+                keyIndex: candidate.index,
+                keyObj: candidate.key,
+                keyName,
+                keyId: candidate.key && typeof candidate.key === 'object' ? candidate.key.id || null : null,
+                probe: permit.probe,
+                selectionReason
+            }
         }
+        return null
     }
 
     /**
@@ -2175,8 +3542,14 @@ export class ChannelManager {
                 priority: ch.priority,
                 enabled: ch.enabled,
                 advanced: ch.advanced,
-                apiKeys: ch.apiKeys,
+                // 持久化稳定 Key id 与运行时熔断状态（剔除临时探测标记）
+                apiKeys: (ch.apiKeys || []).map(key => this.serializeKeyForConfig(key)),
                 strategy: ch.strategy,
+                // 渠道级恢复策略与当前工作 Key（重启后按持久化状态恢复）
+                keyRecoveryPolicy: normalizeKeyRecoveryPolicy(ch.keyRecoveryPolicy),
+                workingKeyId: ch.workingKeyId || null,
+                keyFaultCycleId: ch.keyFaultCycleId || null,
+                allKeysUnavailableNotifiedAt: ch.allKeysUnavailableNotifiedAt || null,
                 // 自定义请求头
                 customHeaders: ch.customHeaders,
                 // 请求头/请求体JSON模板
@@ -2438,6 +3811,7 @@ export class ChannelManager {
     getAllWithStats() {
         return Array.from(this.channels.values()).map(ch => ({
             ...ch,
+            keyRuntime: this.getChannelKeyStatus(ch),
             stats: this.getStats(ch.id) || {
                 totalCalls: 0,
                 successCalls: 0,

@@ -521,6 +521,14 @@ export class ChatService {
             if (!channel) {
                 throw new Error(`未找到可用的渠道，请检查模型配置: ${llmModel}`)
             }
+        } else if (!channelManager.peekUsableChannelKey(channel)) {
+            // 群独立渠道或首选渠道所有 Key 暂不可用：先尝试同模型其他可用渠道
+            const usableAlternative = channelManager.getBestChannel(llmModel)
+            if (usableAlternative && usableAlternative.id !== channel.id) {
+                logger.info(`[ChatService] 渠道 ${channel.name} 暂无可用 API Key，改用 ${usableAlternative.name}`)
+                channel = usableAlternative
+                channelSource = 'fallback-usable-key'
+            }
         }
 
         logger.debug(
@@ -598,14 +606,23 @@ export class ChatService {
             `[ChatService] 模型: ${llmModel} (来源: ${modelSource}, 工具: ${actualEnableTools ? actualTools.length + '个' : '禁用'})`
         )
 
+        let initialChannel = channel
+        let initialKeyUsable = true
         if (channel) {
             clientOptions.adapterType = channel.adapterType
             clientOptions.baseUrl = channel.baseUrl
-            const keyInfo = channelManager.getChannelKey(channel)
-            clientOptions.apiKey = keyInfo.key
-            clientOptions.keyIndex = keyInfo.keyIndex
-            clientOptions.keyObj = keyInfo.keyObj
-            clientOptions.channelName = channel.name
+            initialKeyUsable = Boolean(channelManager.peekUsableChannelKey(channel))
+            if (initialKeyUsable) {
+                const keyInfo = channelManager.getChannelKey(channel)
+                clientOptions.apiKey = keyInfo.key
+                clientOptions.keyIndex = keyInfo.keyIndex
+                clientOptions.keyObj = keyInfo.keyObj
+                clientOptions.channelName = channel.name
+            } else {
+                // 所有 Key 暂不可用：不构造初始客户端，交由委托器尝试同模型渠道/备用模型回退
+                initialChannel = channel
+                clientOptions.keyIndex = -1
+            }
             if (channel.timeout) {
                 clientOptions.timeout = channel.timeout
             }
@@ -650,7 +667,7 @@ export class ChatService {
             }
         }
 
-        const client = await LlmService.createClient(clientOptions)
+        const client = initialKeyUsable ? await LlmService.createClient(clientOptions) : null
         await presetManager.init()
 
         const promptContext = {}
@@ -1080,7 +1097,7 @@ export class ChatService {
         messages.push(userMessage)
         enforceMaxCharacters(messages, maxCharacters, 'ChatService')
 
-        const hasTools = client.tools && client.tools.length > 0
+        const hasTools = Boolean(client?.tools?.length)
         const useStreaming = stream || channelStreaming.enabled === true
         logger.debug(
             `[ChatService] Request: model=${llmModel}, stream=${useStreaming}, tools=${hasTools ? client.tools.length : 0}, channelStreaming=${JSON.stringify(channelStreaming)}`
@@ -1258,11 +1275,11 @@ export class ChatService {
                 }
 
                 // 初始客户端的回调也由委托器生命周期统一接管（通过 onClientBuilt）
-                attachIntermediateCallback(client)
+                if (client) attachIntermediateCallback(client)
 
                 const delegateResult = await delegateRequest({
                     userMessage: requestUserMessage,
-                    initialChannel: channel,
+                    initialChannel: initialChannel,
                     initialClient: client,
                     initialModel: llmModel,
                     clientBaseOptions: clientOptions,
@@ -1443,6 +1460,8 @@ export class ChatService {
             const usedChannelForStats = routeTrace ? routeTrace.usedChannel : actualUsedChannel
             const keyInfo =
                 usedChannelForStats?.id === actualUsedChannel?.id ? actualUsedChannel?.lastUsedKey || {} : {}
+            const routeKeyName = routeTrace?.keyName || keyInfo.keyName || ''
+            const routeKeyStrategy = routeTrace?.strategy || keyInfo.strategy || ''
             const routeFailure = routeTrace?.switchChain.at(-1)
             const routeError = routeFailure?.type === 'failure' ? routeFailure.reason : null
             const requestSuccess = replyUsable && !routeError
@@ -1519,8 +1538,8 @@ export class ChatService {
                                 : null,
                         channelId: routeStats.channelId || `no-channel-${llmModel}`,
                         channelName: routeStats.channelName || `无渠道(${llmModel})`,
-                        keyName: keyInfo.keyName || '',
-                        strategy: keyInfo.strategy || '',
+                        keyName: routeKeyName,
+                        strategy: routeKeyStrategy,
                         duration: requestDuration,
                         source,
                         userId,
