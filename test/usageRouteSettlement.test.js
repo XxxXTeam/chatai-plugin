@@ -122,7 +122,7 @@ for (const source of ['chat', 'bym']) {
         ])
     })
 
-    test(`${source} keeps one terminal failure row and does not copy echoed request text into it`, async () => {
+    test(`${source} keeps one terminal failure row with actual provider text but not in the switch chain`, async () => {
         const f = fixture()
         f.state.providerFetch = payload => {
             assert.ok(JSON.stringify(payload.messages).includes(retryMarker))
@@ -143,7 +143,7 @@ for (const source of ['chat', 'bym']) {
             [r.source, r.success, r.channelId, r.requestedModel, r.stream, r.retryCount],
             [source, false, f.channel.id, 'fixture-model', false, 1]
         )
-        assert.equal(r.error, '400 上游错误正文可能包含请求内容，已省略')
+        assert.equal(r.error, `400 ${retryMarker}`)
         assert.ok(!JSON.stringify(r.switchChain).includes(retryMarker))
         assert.deepEqual(r.switchChain, [
             '初始: Offline BYM @ fixture-model',

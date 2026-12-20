@@ -552,7 +552,9 @@ export async function delegateRequest(params) {
                     success,
                     error,
                     usageError:
-                        !aborted && failure ? formatUsageProviderError(failure, { snapshot, inspection }) : null,
+                        !aborted && failure
+                            ? formatUsageProviderError(failure, { snapshot, inspection, channel, client, options })
+                            : null,
                     switchChain: [
                         ...switchChain.map(step => ({ ...step })),
                         {

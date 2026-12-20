@@ -274,13 +274,14 @@ test('group memory default stays on the primary model and audits only actual sen
     assert.deepEqual([first.request.attempt, second.request.attempt], [1, 2])
     assert.deepEqual([first.retryCount, second.retryCount], [0, 1])
     assert.ok([first, second].every(row => !row.fallbackUsed && Number.isFinite(row.duration) && row.duration >= 0))
-    assert.doesNotMatch(JSON.stringify([first, second]), /private fixture|offline-fixture-alpha/)
+    assert.doesNotMatch(JSON.stringify([first, second]), /offline-fixture-alpha/)
+    assert.ok(first.error.includes(marker))
 })
 
-test('memory detail keeps the checked provider model catalog beyond the legacy cap', async t => {
+test('memory SDK failure writes and reads full multiline detail beyond 8192 characters', async t => {
     const key = 'fixture-custom-header-value'
-    const catalog = Array.from({ length: 32 }, (_, index) => `"relay-supported-model-${index}"`).join(', ')
-    const message = `分组内没有账号支持模型 "${primary}"（当前可用：${catalog}）`
+    const catalog = Array.from({ length: 400 }, (_, index) => `"relay-supported-model-${index}"`).join(', ')
+    const message = `分组内没有账号支持模型 "${primary}"（当前可用：${catalog}）\nInvalid temperature; fixture-custom-header-value (request id: original-memory-id)`
     const failure = () =>
         Response.json(
             { error: { message } },
@@ -298,8 +299,10 @@ test('memory detail keeps the checked provider model catalog beyond the legacy c
     await f.waitForRecords(2)
     const rows = f.records()
     const detail = await route('/usage/record/:id', { params: { id: rows[1].id } })
-    assert.equal(detail.error, `404 ${message} (request id: newapi-memory-detail)`)
-    assert.ok(detail.error.length > 500)
+    assert.equal(detail.error, `404 ${message.replace(key, '[已脱敏]')} (request id: newapi-memory-detail)`)
+    assert.ok(detail.error.length > 8192)
+    const recent = await route('/usage/recent', { query: { page: '1' } })
+    assert.ok(recent.records.every(row => !row.error || row.error.length <= 500))
     assert.ok(!JSON.stringify(rows).includes(key))
     assert.match(detail.switchChain.at(-1), /^失败:/)
 })
@@ -327,7 +330,7 @@ test('memory detail omits both message and ID containing a resolved private head
     assert.equal(f.sent.length, 2)
     await f.waitForRecords(2)
     for (const row of f.records()) {
-        assert.equal(row.error, '503 上游错误正文可能包含请求内容，已省略')
+        assert.equal(row.error, '503 unavailable; [已脱敏]')
         assert.equal(row.request.requestId, null)
     }
 })
@@ -348,7 +351,7 @@ test('group memory usage never stores a private marker echoed only in an HTTP re
     await f.waitForRecords(2)
     for (const { id: rowId } of f.records()) {
         const detail = await route('/usage/record/:id', { params: { id: rowId } })
-        assert.equal(detail.error, '429 上游错误正文可能包含请求内容，已省略')
+        assert.equal(detail.error, '429 unrelated provider quota diagnosis')
         assert.equal(detail.request.requestId, null)
     }
 })
@@ -1131,9 +1134,11 @@ for (const provider of ['claude', 'gemini']) {
         await f.waitForRecords(2)
         const [first, second] = f.records()
         assert.deepEqual([first.success, first.request.requestId], [false, 'req-provider-failure'])
-        assert.match(
+        assert.equal(
             first.error,
-            isClaude ? /^429 上游错误正文可能包含请求内容，已省略/ : /^HTTP 429（上游未提供错误正文）/
+            isClaude
+                ? `429 ${marker} ${fixtureKey('alpha')} (request id: req-provider-failure)`
+                : 'Gemini HTTP 429 (request id: req-provider-failure)'
         )
         assert.match(first.switchChain.at(-1), /\(quota\)$/)
         assert.deepEqual(
@@ -1141,7 +1146,7 @@ for (const provider of ['claude', 'gemini']) {
             [true, 'provider-mapped', `${provider}-reported`, isClaude ? 'req-claude' : 'req-gemini-body']
         )
         assert.deepEqual([second.inputTokens, second.outputTokens, second.cacheReadTokens], [12, 5, 7])
-        assert.doesNotMatch(JSON.stringify(f.records()), /private fixture|offline-fixture/)
+        assert.doesNotMatch(JSON.stringify(f.records()), /offline-fixture-(?:claude|gemini)/)
     })
 
     test(`${provider} aborts a dispatched request at the total deadline when no backup is configured`, async t => {
