@@ -1,5 +1,6 @@
 import express from 'express'
 import cookieParser from 'cookie-parser'
+import { createStaticWebMiddleware } from './middleware/staticFlight.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -487,23 +488,7 @@ class WebServer {
         })
         const webDir = path.join(__dirname, '../../resources/web')
         if (fs.existsSync(webDir)) {
-            this.router.use(
-                express.static(webDir, {
-                    setHeaders: (res, filePath) => {
-                        const extension = path.extname(filePath).toLowerCase()
-                        const relativePath = path.relative(webDir, filePath).split(path.sep).join('/')
-                        if (extension === '.html' || extension === '.txt') {
-                            res.setHeader('Cache-Control', 'no-cache')
-                        } else if (relativePath === 'sw.js') {
-                            res.setHeader('Cache-Control', 'no-cache')
-                        } else if (relativePath.startsWith('_next/static/')) {
-                            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
-                        } else if (extension === '.ico' || extension === '.png' || extension === '.svg') {
-                            res.setHeader('Cache-Control', 'public, max-age=86400')
-                        }
-                    }
-                })
-            )
+            this.router.use(createStaticWebMiddleware(webDir))
         }
     }
 

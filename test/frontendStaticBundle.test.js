@@ -48,7 +48,10 @@ test('静态 memory 页面包含可写知识图谱工作台代码', () => {
 })
 
 test('静态 HTML 与 RSC 载荷启用协商缓存而非沿用旧缓存', () => {
-    const source = fs.readFileSync(path.resolve('src/services/webServer.js'), 'utf8')
+    const serverSource = fs.readFileSync(path.resolve('src/services/webServer.js'), 'utf8')
+    assert.match(serverSource, /import \{ createStaticWebMiddleware \} from '\.\/middleware\/staticFlight\.js'/)
+    assert.match(serverSource, /this\.router\.use\(createStaticWebMiddleware\(webDir\)\)/)
+    const source = fs.readFileSync(path.resolve('src/services/middleware/staticFlight.js'), 'utf8')
     assert.match(source, /extension === '\.html' \|\| extension === '\.txt'/)
     assert.match(source, /res\.setHeader\('Cache-Control', 'no-cache'\)/)
 })
