@@ -16,6 +16,71 @@ import { StandardBotApi } from '../../core/platform/index.js'
 import { resolveClientTemperature } from './TemperatureResolver.js'
 import { delegateRequest } from './LlmDelegator.js'
 import { getCachedMessage, getRecentQQBotMessages } from '../storage/MessageCache.js'
+import { statsService } from '../stats/StatsService.js'
+import { formatUsageSwitchChain } from '../stats/UsageSwitchChain.js'
+
+// 一次委托只结算一次。历史写回冲突、压缩后的处理以及统计自身都不参与重试。
+async function requestContextSummary({ client, prompt, requestOptions, source, groupId }) {
+    const started = Date.now()
+    const model = requestOptions.model
+    let trace
+    let delegated
+    let text
+    try {
+        delegated = await delegateRequest({
+            userMessage: { role: 'user', content: [{ type: 'text', text: prompt }] },
+            initialModel: model,
+            initialChannel: client._channelInfo?.channel || null,
+            initialClient: client,
+            clientBaseOptions: {},
+            requestOptions,
+            event: null,
+            source,
+            onRouteTrace: route => {
+                trace = route
+            }
+        })
+        text = delegated.response?.contents?.[0]?.text?.trim()
+        return text
+    } finally {
+        try {
+            const channel = trace ? trace.usedChannel : delegated?.usedChannel
+            const usedModel = trace?.usedModel || delegated?.usedModel || model || 'unknown'
+            let chain = trace?.switchChain ?? delegated?.switchChain
+            const end = chain?.at(-1)
+            if (!text && end?.type === 'success') {
+                chain = [...chain.slice(0, -1), { ...end, type: 'failure', reason: 'no-usable-response' }]
+            }
+            const success = Boolean(text) && end?.type !== 'failure'
+            // 外部客户端可能没有请求快照，上游错误也可能回显完整对话。仅保存固定标签和路由链。
+            const empty = Boolean(delegated) || end?.reason === 'empty'
+            await statsService.recordApiCall({
+                source,
+                groupId: groupId || null,
+                channelId: channel?.id || `no-channel-${usedModel}`,
+                channelName: channel?.name || `无渠道(${usedModel})`,
+                model: usedModel,
+                effectiveModel: trace?.effectiveModel,
+                reportedModel: trace?.reportedModel ?? delegated?.reportedModel ?? null,
+                keyIndex: trace?.keyIndex ?? -1,
+                keyName: trace?.keyName || '',
+                strategy: trace?.strategy || '',
+                stream: Boolean(requestOptions.stream),
+                duration: Date.now() - started,
+                retryCount: trace?.totalRetryCount ?? 0,
+                channelSwitched: trace?.channelSwitched ?? false,
+                previousChannelId: trace?.channelSwitched ? trace.initialChannel?.id : null,
+                fallbackUsed: trace?.fallbackUsed ?? false,
+                switchChain: formatUsageSwitchChain(chain),
+                apiUsage: delegated?.usage ?? trace?.emptyUsage ?? null,
+                success,
+                error: success ? null : empty ? '模型未返回可用回复' : '模型请求失败'
+            })
+        } catch {
+            logger.debug('[ContextManager] 总结调用统计失败')
+        }
+    }
+}
 
 /** 请求计数器条目上限，超出后清理已归零的残留键 */
 const REQUEST_COUNTER_MAX_SIZE = 5000
@@ -416,18 +481,13 @@ export class ContextManager {
                 return false
             }
 
-            const delegated = await delegateRequest({
-                userMessage: { role: 'user', content: [{ type: 'text', text: prompt }] },
-                initialModel: model,
-                initialChannel: client._channelInfo?.channel || null,
-                initialClient: client,
-                clientBaseOptions: {},
+            const summaryText = await requestContextSummary({
+                client,
+                prompt,
                 requestOptions: summonRequestOptions,
-                event: null,
-                source: 'context-summarize'
+                source: 'context-summarize',
+                groupId
             })
-            const result = delegated.response
-            const summaryText = result?.contents?.[0]?.text?.trim()
             if (!summaryText) return false
 
             const summaryMessage = {
@@ -1865,13 +1925,13 @@ export class ContextManager {
 
         switch (strategy) {
             case 'summarize':
-                return this._compressBySummarize(messages, ctxConfig, options)
+                return this._compressBySummarize(messages, ctxConfig, options, conversationId)
             case 'truncate':
                 return this._compressByTruncate(messages, ctxConfig)
             case 'sliding-window':
                 return this._compressBySlidingWindow(messages, ctxConfig)
             default:
-                return this._compressBySummarize(messages, ctxConfig, options)
+                return this._compressBySummarize(messages, ctxConfig, options, conversationId)
         }
     }
 
@@ -1879,7 +1939,7 @@ export class ContextManager {
      * 总结策略压缩
      * @private
      */
-    async _compressBySummarize(messages, ctxConfig, options = {}) {
+    async _compressBySummarize(messages, ctxConfig, options = {}, conversationId) {
         const preserveCount = ctxConfig.preserveRecentMessages
         const systemMessages = messages.filter(m => m.role === 'system')
         const nonSystemMessages = messages.filter(m => m.role !== 'system')
@@ -1938,18 +1998,13 @@ export class ContextManager {
                 return this._compressByTruncate(messages, ctxConfig)
             }
 
-            const delegated = await delegateRequest({
-                userMessage: { role: 'user', content: [{ type: 'text', text: prompt }] },
-                initialModel: model,
-                initialChannel: client._channelInfo?.channel || null,
-                initialClient: client,
-                clientBaseOptions: {},
+            const summaryText = await requestContextSummary({
+                client,
+                prompt,
                 requestOptions: compressRequestOptions,
-                event: null,
-                source: 'context-compress'
+                source: 'context-compress',
+                groupId: groupId || extractConversationGroupId(conversationId)
             })
-            const result = delegated.response
-            const summaryText = result.contents?.[0]?.text?.trim()
 
             if (summaryText) {
                 const summaryMsg = {

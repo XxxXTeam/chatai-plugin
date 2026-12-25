@@ -348,6 +348,115 @@ function makeList(count, pick = index => ({})) {
     )
 }
 
+test('渠道卡片：跨渠道按逻辑请求去重，保留旧记录和原始来源，不改变调用记录', async t => {
+    const audit = (id, channelId, attempt, success = false) =>
+        makeRecord(id, {
+            channelId,
+            source: '群记忆总结',
+            success,
+            request: { logicalRequestId: 'run', attempt, text: 'private' }
+        })
+    const rows = [
+        ...['test', 'batch-test', 'health_check', 'channel-health-check', 'probe'].map(source => makeRecord(9, { source })),
+        makeRecord(8, { success: null }),
+        audit(7, 'deleted', 3, true),
+        audit(6, 'channel-b', 2),
+        audit(5, 'channel-a', 1),
+        makeRecord(4, { source: '记忆提取', success: false }),
+        makeRecord(3, { channelId: 'channel-b', source: 'memory_user' })
+    ].map(row => JSON.stringify(row))
+    const fake = stubRedisWritable(rows)
+    t.after(fake.restore)
+    const ids = ['channel-a', 'channel-b']
+    const calls = await usageStats.getLatestChannelCalls(ids)
+    assert.deepEqual(calls.get(ids[0]), { id: 4, at: 1004, success: false, source: '记忆提取' })
+    assert.deepEqual(calls.get(ids[1]), { id: 3, at: 1003, success: true, source: 'memory_user' })
+    assert.equal(calls.size, 2)
+    assert.ok(!JSON.stringify(usageStats._filterIndex).includes('private'))
+    assert.equal((await usageStats.getRecentPaged(1, 10, { source: 'memory_group' })).pagination.total, 3)
+})
+
+test('渠道卡片：共享索引，校验头部和命中位置，增量写入和清空后立即生效', async t => {
+    const rows = makeList(1200, id => ({ source: id > 1195 ? 'test' : 'chat' }))
+    const fake = stubRedisWritable(rows)
+    t.after(fake.restore)
+    t.mock.property(usageStats, 'recentStats', [])
+    const latest = async () => (await usageStats.getLatestChannelCalls(['channel-a'])).get('channel-a')
+    await usageStats.getRecentPaged(1, 1, { source: 'test' })
+    fake.calls.length = 0
+    assert.equal((await latest()).id, 1195)
+    assert.deepEqual(fake.calls, [[0, 0], [5, 5]])
+    rows[5] = JSON.stringify(makeRecord(2000, { source: 'test' }))
+    assert.equal((await latest()).id, 1194)
+    rows[0] = JSON.stringify(makeRecord(2001))
+    assert.equal((await latest()).id, 2001)
+    fake.calls.length = 0
+    const id = await usageStats.record({ channelId: 'channel-a', source: 'chat', success: false })
+    assert.equal((await latest()).id, id)
+    assert.deepEqual(fake.calls, [[0, 0]])
+    rows.length = 0
+    assert.equal(await latest(), undefined, 'Redis 已清空时不能复活内存旧记录')
+})
+
+test('渠道卡片：首批已命中时停止读取，热路径只校验头和候选；后续筛选仍覆盖全窗口', async t => {
+    const rows = makeList(3000, id => ({ channelId: id === 2998 ? 'channel-b' : 'channel-a' }))
+    const fake = stubRedisWritable(rows)
+    t.after(fake.restore)
+    const ids = ['channel-a', 'channel-b']
+    const first = await usageStats.getLatestChannelCalls(ids)
+    assert.equal(first.get('channel-b').id, 2998)
+    assert.ok(fake.calls.reduce((n, [start, end]) => n + end - start + 1, 0) <= 100)
+    fake.calls.length = 0
+    assert.deepEqual(await usageStats.getLatestChannelCalls(ids), first)
+    assert.deepEqual(fake.calls, [[0, 0], [2, 2]])
+    assert.equal((await usageStats.getRecentPaged(1, 1, { source: 'chat' })).pagination.total, 3000)
+})
+
+test('渠道卡片：并发分页不能丢失首屏命中或用前缀充当全部记录', async t => {
+    const rows = makeList(1000)
+    const fake = stubRedisWritable(rows)
+    t.after(fake.restore)
+    const [first, second, page] = await Promise.all([
+        usageStats.getLatestChannelCalls(['channel-a']),
+        usageStats.getLatestChannelCalls(['channel-a']),
+        usageStats.getRecentPaged(1, 1, { source: 'chat' })
+    ])
+    assert.equal(first.get('channel-a')?.id, 1000)
+    assert.deepEqual(second, first)
+    assert.equal(page.pagination.total, 1000)
+})
+
+test('渠道卡片：分散的命中位置在同一次 Redis pipeline 中校验', async t => {
+    const rows = makeList(200, id => ({ channelId: `channel-${id}` }))
+    const fake = stubRedisWritable(rows)
+    t.after(fake.restore)
+    const ids = ['channel-199', 'channel-150', 'channel-9']
+    const expected = await usageStats.getLatestChannelCalls(ids)
+    fake.calls.length = 0
+    const batches = []
+    t.mock.property(redisClient, 'client', {
+        pipeline(commands) {
+            batches.push(commands)
+            return { exec: async () => commands.map(([, , start, stop]) => [null, rows.slice(start, stop + 1)]) }
+        }
+    })
+    assert.deepEqual(await usageStats.getLatestChannelCalls(ids), expected)
+    assert.equal(batches.length, 1)
+    assert.deepEqual(fake.calls, [])
+})
+
+test('渠道卡片：Redis 断连或异常时只用内存中的已结算行', async t => {
+    t.mock.property(usageStats, 'recentStats', [makeRecord(2, { source: 'test' }), makeRecord(1)])
+    for (const options of [{ connected: false }, { fail: true }]) {
+        const fake = stubRedis([], options)
+        try {
+            assert.equal((await usageStats.getLatestChannelCalls(['channel-a'])).get('channel-a').id, 1)
+        } finally {
+            fake.restore()
+        }
+    }
+})
+
 test('筛选索引：首次全量扫描，之后筛选与翻页只读取当前页', async () => {
     const rawRecords = makeList(300, id => ({ source: id % 3 === 0 ? 'bym' : 'chat', success: id % 10 !== 0 }))
     const fake = stubRedisWritable(rawRecords)
