@@ -889,6 +889,18 @@ export async function delegateRequest(params) {
                 return null
             }
         }
+        const recordDisplayCall = success => {
+            if (!clientChannelSignature || requestSignal?.aborted) return
+            // 仅记录实际使用且配置未变的渠道，展示状态异常不能触发重试。
+            try {
+                const savedChannel = channelManager.get(currentChannel.id)
+                if (!savedChannel || getChannelConfigSignature(savedChannel) !== clientChannelSignature) return
+                if (success) channelDisplayHealthStore.recordRealDelegateSuccess(savedChannel, Date.now())
+                else channelDisplayHealthStore.recordRealDelegateFailure(savedChannel, Date.now())
+            } catch (error) {
+                logger.debug('[LlmDelegator] 渠道展示状态记录失败:', error.message)
+            }
+        }
         target = { channel: null, model }
         routeFailureReason = undefined
         keyRotationReason = undefined
@@ -1057,6 +1069,7 @@ export async function delegateRequest(params) {
             if (testObserver?.shouldCancelBeforeSend?.()) return null
             retryStats.totalAttempts++
             let turnEffectsStarted = false
+            let awaitingResponse = false
             target = { channel: currentChannel, model }
             currentUsageFailure = null
             let statsOptions
@@ -1225,6 +1238,7 @@ export async function delegateRequest(params) {
                         }
                     }
 
+                    awaitingResponse = true
                     const stream = await currentClient.streamMessage(streamHistory, finalOptions)
                     const isClaudeStream = currentClient.name === 'claude'
                     const captureUsage =
@@ -1273,6 +1287,7 @@ export async function delegateRequest(params) {
                             turnEffectsStarted = true
                         }
                     }
+                    awaitingResponse = typeof currentClient.sendMessage === 'function'
                     result = await sendMessage(currentClient, finalOptions, {
                         channel: currentChannel,
                         model,
@@ -1281,6 +1296,7 @@ export async function delegateRequest(params) {
                     })
                 }
                 signal?.throwIfAborted()
+                awaitingResponse = false
                 testObserver?.onResponse?.(result?.model, result?.usage)
                 routeReportedModel = result?.model || null
                 if (result?.model) {
@@ -1298,6 +1314,7 @@ export async function delegateRequest(params) {
                         !hasTextContent(result) &&
                         emptyRetryCount < emptyRetries
                     ) {
+                        recordDisplayCall(false)
                         // 空文本：独立预算内原地退避重试
                         bumpStreak(currentChannel)
                         emptyRetryCount++
@@ -1307,6 +1324,7 @@ export async function delegateRequest(params) {
                         continue
                     }
                     // 成功
+                    recordDisplayCall(true)
                     usedModel = model
                     usedChannel = currentChannel
                     response = result
@@ -1329,19 +1347,10 @@ export async function delegateRequest(params) {
                             keyId: builtKeyInfo?.keyId ?? null
                         })
                     }
-                    if (clientChannelSignature) {
-                        // 展示证据不能让一次成功的模型响应进入失败重试。
-                        try {
-                            const savedChannel = channelManager.get(currentChannel.id)
-                            if (savedChannel && getChannelConfigSignature(savedChannel) === clientChannelSignature)
-                                channelDisplayHealthStore.recordRealDelegateSuccess(savedChannel, Date.now())
-                        } catch (error) {
-                            logger.debug('[LlmDelegator] 渠道展示状态记录失败:', error.message)
-                        }
-                    }
                     return true
                 }
 
+                recordDisplayCall(false)
                 routeFailureReason = 'empty'
 
                 // 空响应：先原地退避，再切 Key → 切渠道 → 渠道连续失败强制切换 → 原地重试
@@ -1411,6 +1420,7 @@ export async function delegateRequest(params) {
                 break
             } catch (error) {
                 onlyEmptyResponses = false
+                if (awaitingResponse && (error?.name !== 'AbortError' || signal?.aborted)) recordDisplayCall(false)
                 if (signal?.aborted) {
                     // 用户取消：释放恢复试用名额，不计入 Key 健康失败
                     try {

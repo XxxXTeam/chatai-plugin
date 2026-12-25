@@ -168,7 +168,7 @@ function createHealthStore() {
         isValidRunId: isValidHealthRunId,
         async getDisplayHealth(channel) {
             calls.reads.push(channel.id)
-            return { test: null, lastSuccessAt: null }
+            return { test: null, lastSuccessAt: null, lastCall: null }
         },
         async reconcileChannels(channels) {
             calls.prunes.push(channels)
@@ -383,7 +383,7 @@ test('GET /api/channels/list adds displayHealth without changing channel state',
     const response = await request('/list')
 
     assert.equal(response.status, 200)
-    assert.deepEqual(response.body.data[0].displayHealth, { test: null, lastSuccessAt: null })
+    assert.deepEqual(response.body.data[0].displayHealth, { test: null, lastSuccessAt: null, lastCall: null })
     assert.equal(response.headers.get('cache-control'), 'no-store')
     assert.equal(fixture.healthStore.calls.reads.length, 1)
     assert.equal(fixture.channels[0].displayHealth, undefined)
@@ -521,7 +521,11 @@ test('an unconfigured model still dispatches when no health ticket is issued', a
 
     assert.equal(response.status, 200)
     assert.equal(dispatched, 1)
-    assert.deepEqual(await store.getDisplayHealth(fixture.channels[0]), { test: null, lastSuccessAt: null })
+    assert.deepEqual(await store.getDisplayHealth(fixture.channels[0]), {
+        test: null,
+        lastSuccessAt: null,
+        lastCall: null
+    })
 })
 
 test('channel primary locked test records test outcome but preserves existing status/stat side effects', async t => {

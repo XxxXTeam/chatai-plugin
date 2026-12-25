@@ -157,6 +157,7 @@ export function createCacheRoundTripFixture({
         init: async () => {},
         get: id => (id === channel.id ? channel : undefined),
         getBestChannel: () => channel,
+        peekUsableChannelKey: () => ({ keyIndex: 0 }),
         getChannelKey: () => ({ key: 'fixture-key', keyIndex: 0 }),
         getActualModel: () => ({ actualModel: model, mapped: false }),
         startRequest: noop,

@@ -10,6 +10,7 @@ import { describe, test, before, after } from 'node:test'
 import { delegateRequest, channelSupportsModel } from '../src/services/llm/LlmDelegator.js'
 import { channelManager } from '../src/services/llm/ChannelManager.js'
 import config from '../config/config.js'
+import { channelDisplayHealthStore as health } from '../src/services/health/channelDisplayHealth.js'
 
 /** 原 fallback 配置暂存（顶层 after 钩子恢复用） */
 let originalFallback = null
@@ -135,7 +136,8 @@ async function runDelegate(params, channels, extra = {}) {
             initialClient: params.initialClient || null,
             requestOptions: params.requestOptions || {},
             source: params.source || 'test-delegator',
-            testMode: true,
+            testMode: params.testMode ?? true,
+            signal: params.signal,
             onRouteTrace: params.onRouteTrace,
             ...(params.lockChannel !== undefined ? { lockChannel: params.lockChannel } : {})
         })
@@ -503,4 +505,97 @@ describe('delegateRequest 生命周期与统计', () => {
         assert.equal(mock.calls[0].model, 'qwen')
         channelManager.channels.delete('map-ch')
     })
+})
+
+function useOfflineHealth(t) {
+    t.mock.method(health, 'getFilePath', () => '/offline/health.json')
+    t.mock.method(health, 'readState', async () => null)
+    t.mock.method(health, 'scheduleFlush', () => null)
+    const previous = config.config.llm.fallback
+    config.config.llm.fallback = { ...previous, maxRetries: 1, retryDelay: 1 }
+    t.after(() => {
+        config.config.llm.fallback = previous
+    })
+}
+
+test('display health follows each dispatched channel, not the logical request', async t => {
+    useOfflineHealth(t)
+    const a = makeChannel('display-a', { models: ['m'] })
+    const b = makeChannel('display-b', { models: ['m'] })
+    const params = { source: 'chat', testMode: false, initialModel: 'm', initialChannel: a }
+    const failure = Object.assign(new Error('fixture quota'), { status: 429 })
+    const first = makeMockClient([failure])
+    const second = makeMockClient(['__EMPTY__', 'ok'])
+    const observations = []
+    const send = second.sendMessage
+    second.sendMessage = async (...args) => {
+        observations.push((await health.getDisplayHealth(b)).lastCall)
+        return send(...args)
+    }
+    const result = await runDelegate(
+        { ...params, initialClient: first, clientFactory: async () => ({ client: second, keyIndex: 0 }) },
+        [a, b]
+    )
+    assert.equal(result.usedChannel.id, b.id)
+    assert.equal(first.calls.length, 1)
+    assert.equal((await health.getDisplayHealth(a)).lastCall?.success, false)
+    assert.deepEqual(
+        observations.map(call => call?.success),
+        [undefined, false]
+    )
+    const saved = await health.getDisplayHealth(b)
+    assert.ok(Number.isSafeInteger(saved.lastSuccessAt))
+    assert.deepEqual(saved.lastCall, { at: saved.lastSuccessAt, success: true })
+})
+
+test('local setup failures, cancellation and locked or test calls leave display health untouched', async t => {
+    useOfflineHealth(t)
+    const ch = makeChannel('display-skip', { models: ['m'] })
+    const invoke = options =>
+        runDelegate({ source: 'chat', testMode: false, initialModel: 'm', initialChannel: ch, ...options }, [ch])
+    await assert.rejects(invoke({ clientFactory: async () => ({ client: null }) }))
+    const controller = new AbortController()
+    await assert.rejects(
+        invoke({ signal: controller.signal, initialClient: { sendMessage: async () => controller.abort() } }),
+        { name: 'AbortError' }
+    )
+    for (const options of [{ lockChannel: true }, { testMode: true }, { source: 'health-check' }]) {
+        await invoke({ ...options, initialClient: makeMockClient(['ok']) })
+        await assert.rejects(invoke({ ...options, initialClient: makeMockClient([new Error('fixture error')]) }))
+    }
+    assert.equal((await health.getDisplayHealth(ch)).lastCall, null)
+})
+
+test('stream errors and empty streams record failure only against the dispatched configuration', async t => {
+    useOfflineHealth(t)
+    const ch = makeChannel('display-stream', { models: ['m'] })
+    const invoke = streamMessage =>
+        runDelegate(
+            {
+                source: 'chat',
+                testMode: false,
+                initialModel: 'm',
+                initialChannel: ch,
+                initialClient: { name: 'openai', streamMessage },
+                requestOptions: { stream: true }
+            },
+            [ch]
+        )
+    await assert.rejects(invoke(async () => []))
+    assert.equal((await health.getDisplayHealth(ch)).lastCall?.success, false)
+    await health.invalidate(ch.id)
+    await assert.rejects(
+        invoke(async () => {
+            throw new Error('stream interrupted')
+        })
+    )
+    assert.equal((await health.getDisplayHealth(ch)).lastCall?.success, false)
+    await health.invalidate(ch.id)
+    await assert.rejects(
+        invoke(async () => {
+            ch.name += '-updated'
+            throw new Error('stream interrupted')
+        })
+    )
+    assert.equal((await health.getDisplayHealth(ch)).lastCall, null)
 })
