@@ -55,8 +55,7 @@ test('display health counts only completed results and proves full coverage only
     }
     assert.deepEqual(buildDisplayHealth(channel(), state, at), {
         test: { passed: 1, failed: 1, total: 2, tested: 2, hasWildcard: false, fullCoverage: true, at },
-        lastSuccessAt: 1699999999000,
-        lastCall: null
+        lastSuccessAt: 1699999999000
     })
     const wildcardChannel = channel({ models: ['m1', '*'] })
     const wildcardState = { ...state, signature: getChannelConfigSignature(wildcardChannel) }
@@ -462,11 +461,7 @@ test('a successful call on changed configuration is kept on first read after res
     const restarted = makeStore()
     const updated = channel({ advanced: { timeout: 1234 } })
     restarted.recordRealDelegateSuccess(updated, 6000)
-    assert.deepEqual(await restarted.getDisplayHealth(updated), {
-        test: null,
-        lastSuccessAt: 6000,
-        lastCall: { at: 6000, success: true }
-    })
+    assert.deepEqual(await restarted.getDisplayHealth(updated), { test: null, lastSuccessAt: 6000 })
 })
 
 test('lack of data path before initialization does not poison later loads', async () => {
@@ -479,46 +474,4 @@ test('lack of data path before initialization does not poison later loads', asyn
     await store.recordTestResult(ch, { model: 'm1', success: true })
     await store.flush()
     assert.equal(io.writes.length, 1)
-})
-
-test('real calls merge across lazy loading and restart without losing an earlier success', async () => {
-    const ch = channel()
-    const io = memoryIo()
-    const options = { io, filePath: '/offline/health.json', scheduleFlush: () => null }
-    const store = new ChannelDisplayHealthStore(options)
-    store.recordRealDelegateSuccess(ch, 1000)
-    store.recordRealDelegateFailure(ch, 3000)
-    store.recordRealDelegateSuccess(ch, 2000)
-    await store.flush()
-    const restarted = new ChannelDisplayHealthStore(options)
-    restarted.recordRealDelegateFailure(ch, 1500)
-    assert.deepEqual(await restarted.getDisplayHealth(ch), {
-        test: null,
-        lastSuccessAt: 2000,
-        lastCall: { at: 3000, success: false }
-    })
-    restarted.recordRealDelegateSuccess(ch, 3000)
-    assert.deepEqual((await restarted.getDisplayHealth(ch)).lastCall, { at: 3000, success: true })
-    await restarted.invalidate(ch.id)
-    assert.equal((await restarted.getDisplayHealth(ch)).lastCall, null)
-    restarted.recordRealDelegateFailure(ch, 4000)
-    assert.equal((await restarted.getDisplayHealth(channel({ models: ['other'] }))).lastCall, null)
-})
-
-test('legacy and malformed records do not imply a last call or expose extra fields', async () => {
-    const ch = channel()
-    const signature = getChannelConfigSignature(ch)
-    const lastCallWithExtra = { at: 30, success: false, message: 'fixture' }
-    assert.deepEqual(buildDisplayHealth(ch, { signature, lastCall: lastCallWithExtra }).lastCall, {
-        at: 30,
-        success: false
-    })
-    for (const lastCall of [undefined, { at: 30, success: 'false' }, { at: -1, success: true }]) {
-        const entry = { signature, lastSuccessAt: 20, lastCall }
-        const io = memoryIo({ version: 1, channels: { [ch.id]: entry } })
-        const store = new ChannelDisplayHealthStore({ io, filePath: '/offline/health.json', scheduleFlush: () => null })
-        assert.deepEqual(await store.getDisplayHealth(ch), { test: null, lastSuccessAt: 20, lastCall: null })
-        store.recordRealDelegateFailure(ch, 10)
-        assert.equal((await store.getDisplayHealth(ch)).lastCall, null)
-    }
 })

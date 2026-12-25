@@ -58,6 +58,7 @@ class UsageStats {
         this._filterIndexBuilding = null
         this._filterIndexWrites = 0
         this._filterIndexBuiltAt = 0
+        this._filterIndexLength = 0 // 渠道首屏可只缓存前缀；分页仍须校验索引实际条数
         // 索引最长存活时间：兜底外部直接改写 Redis（LSET/LREM 等）造成的字段过期
         this.filterIndexMaxAgeMs = 10 * 60 * 1000
         this.filterIndexWarmEnabled = true
@@ -75,7 +76,9 @@ class UsageStats {
             channelId: record.channelId,
             model: record.model,
             success: record.success,
-            source: record.source
+            source: record.source,
+            logicalRequestId:
+                typeof record.request?.logicalRequestId === 'string' ? record.request.logicalRequestId : null
         }
     }
 
@@ -104,34 +107,50 @@ class UsageStats {
     }
 
     /**
-     * 全量扫描一次 Redis 列表，重建筛选索引。并发调用共享同一次构建。
+     * 分批扫描 Redis 列表，重建筛选索引。渠道首屏可提前结束且不保留原文。
+     * 并发分页若遇到渠道构建任务，等它完成后再获取完整索引和原文。
      * 构建期间若有新记录写入，本次结果只返回给调用方、不缓存，下次查询再重建。
-     * @returns {Promise<{raw: string[], index: Array<Object|null>}>}
+     * @returns {Promise<{raw: string[]|null, index: Array<Object|null>, writesBefore: number}>}
      */
-    async _buildFilterIndex() {
-        if (this._filterIndexBuilding) return this._filterIndexBuilding
+    async _buildFilterIndex(channelIds = null, length = MAX_RECORDS) {
+        if (this._filterIndexBuilding) {
+            const built = await this._filterIndexBuilding
+            if (built.raw) return built
+            if (channelIds && built.index.length >= length) return built
+            if (channelIds && this._selectChannelCalls(built.index, channelIds).calls.size === channelIds.size)
+                return built
+            return this._buildFilterIndex(channelIds, length)
+        }
         const writesBefore = this._filterIndexWrites
         this._filterIndex = null
         const task = (async () => {
             // 分批读取并解析，批次之间让出事件循环，避免一次性解析几十 MB 卡住机器人收发消息
-            const raw = []
+            const raw = channelIds ? null : []
             const index = []
-            for (let start = 0; start < MAX_RECORDS; start += FILTER_INDEX_BATCH) {
-                const stop = Math.min(start + FILTER_INDEX_BATCH, MAX_RECORDS) - 1
+            let selection
+            while (index.length < length) {
+                const start = index.length
+                const batch = channelIds && !start ? DETAIL_SCAN_BATCH : FILTER_INDEX_BATCH
+                const stop = Math.min(start + batch, length) - 1
                 const chunk = await redisClient.lrange(STATS_LIST_KEY, start, stop)
                 const items = Array.isArray(chunk) ? chunk : []
                 for (const item of items) {
-                    raw.push(item)
+                    raw?.push(item)
                     index.push(this._toIndexEntry(this._parseRaw(item)))
                 }
-                if (items.length < stop - start + 1) break
+                if (items.length < stop - start + 1 || index.length === length) break
+                if (channelIds) {
+                    selection = this._selectChannelCalls(index, channelIds, start, selection)
+                    if (selection.calls.size === channelIds.size) break
+                }
                 await new Promise(resolve => setImmediate(resolve))
             }
             if (writesBefore === this._filterIndexWrites && redisClient.isConnected !== false) {
                 this._filterIndex = index
+                this._filterIndexLength = channelIds ? length : index.length
                 this._filterIndexBuiltAt = Date.now()
             }
-            return { raw, index }
+            return { raw, index, writesBefore }
         })()
         this._filterIndexBuilding = task
         try {
@@ -168,7 +187,18 @@ class UsageStats {
             if (last && position === last.end + 1) last.end = position
             else runs.push({ start: position, end: position })
         }
-        const chunks = await Promise.all(runs.map(run => redisClient.lrange(STATS_LIST_KEY, run.start, run.end)))
+        let chunks
+        if (runs.length > 1 && redisClient.client?.pipeline && redisClient.isConnected) {
+            // 分散的命中位置也只需一次往返，不逐渠道等待 Redis。
+            const commands = runs.map(({ start, end }) => ['lrange', STATS_LIST_KEY, start, end])
+            const results = await redisClient.client.pipeline(commands).exec()
+            chunks = results.map(([error, rows]) => {
+                if (error) throw error
+                return rows
+            })
+        } else {
+            chunks = await Promise.all(runs.map(run => redisClient.lrange(STATS_LIST_KEY, run.start, run.end)))
+        }
         const byPosition = new Map()
         runs.forEach((run, runIndex) => {
             const chunk = Array.isArray(chunks[runIndex]) ? chunks[runIndex] : []
@@ -234,6 +264,69 @@ class UsageStats {
         return {
             total: positions.length,
             records: positions.slice(start, start + limit).map(p => this._parseRaw(built.raw[p]))
+        }
+    }
+
+    /**
+     * 按调用记录顺序（LPUSH，最新在前）取各渠道最后一次结算结果。
+     * 记忆审计逐 attempt 写入，必须先跨渠道去重，再筛选当前仍存在的渠道。
+     * 普通调用只认最终 channelId，不从 switchChain 推断中间失败。
+     */
+    _selectChannelCalls(index, channelIds, start = 0, state = {}) {
+        const { seen = new Set(), calls = new Map(), positions = [] } = state
+        for (let position = start; position < index.length; position++) {
+            const entry = index[position]
+            if (!entry || typeof entry.success !== 'boolean' || !Number.isFinite(entry.timestamp)) continue
+            const { id, timestamp, success, source, logicalRequestId, channelId } = entry
+            if (!(typeof id === 'string' && id) && !Number.isFinite(id)) continue
+            if (typeof source !== 'string' || /(?:^|[-_])(?:test|probe|health[-_]?check)$/i.test(source)) continue
+            if (logicalRequestId) {
+                if (seen.has(logicalRequestId)) continue
+                seen.add(logicalRequestId)
+            }
+            if (!channelIds.has(channelId) || calls.has(channelId)) continue
+            calls.set(channelId, { id, at: timestamp, success, source })
+            positions.push(position)
+            if (calls.size === channelIds.size) break
+        }
+        return { calls, positions, seen }
+    }
+
+    async getLatestChannelCalls(channelIds) {
+        const wanted = new Set(channelIds)
+        if (!wanted.size) return new Map()
+        const fromMemory = () =>
+            this._selectChannelCalls(
+                this.recentStats.map(row => this._toIndexEntry(row)),
+                wanted
+            ).calls
+        if (redisClient.isConnected === false) return fromMemory()
+        try {
+            const length = Math.min(Number(await redisClient.llen(STATS_LIST_KEY)), MAX_RECORDS)
+            if (redisClient.isConnected === false) return fromMemory()
+            if (!Number.isInteger(length) || length < 0) return fromMemory()
+            if (length === 0) {
+                this._filterIndex = null
+                return new Map()
+            }
+            const index = this._filterIndex
+            if (
+                index &&
+                this._filterIndexLength === length &&
+                Date.now() - this._filterIndexBuiltAt < this.filterIndexMaxAgeMs
+            ) {
+                const { calls, positions } = this._selectChannelCalls(index, wanted)
+                if (
+                    (index.length === length || calls.size === wanted.size) &&
+                    (await this._fetchIndexedRecords(positions, index))
+                )
+                    return calls
+            }
+            const built = await this._buildFilterIndex(wanted, length)
+            if (redisClient.isConnected === false || built.writesBefore !== this._filterIndexWrites) return fromMemory()
+            return this._selectChannelCalls(built.index, wanted).calls
+        } catch {
+            return fromMemory()
         }
     }
 
@@ -477,6 +570,7 @@ class UsageStats {
             // 同步更新筛选索引（与 Redis 的 LPUSH + LTRIM 保持同样的顺序和长度）
             if (this._filterIndex && pushed > 0) {
                 this._filterIndex.unshift(this._toIndexEntry(fullRecord))
+                this._filterIndexLength = Math.min(this._filterIndexLength + 1, MAX_RECORDS)
                 if (this._filterIndex.length > MAX_RECORDS) this._filterIndex.length = MAX_RECORDS
             } else {
                 this._filterIndex = null

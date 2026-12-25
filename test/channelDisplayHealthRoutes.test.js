@@ -168,7 +168,7 @@ function createHealthStore() {
         isValidRunId: isValidHealthRunId,
         async getDisplayHealth(channel) {
             calls.reads.push(channel.id)
-            return { test: null, lastSuccessAt: null, lastCall: null }
+            return { test: null, lastSuccessAt: null }
         },
         async reconcileChannels(channels) {
             calls.prunes.push(channels)
@@ -333,7 +333,8 @@ function channelRouteFixture(
         channelManager: manager,
         delegateRequest: delegate,
         healthStore,
-        statsService
+        statsService,
+        usageStats: history?.usageStats ?? offlineUsageHistory().usageStats
     })
     return { router, healthStore, manager, channels, statsCalls, managerEvents }
 }
@@ -387,6 +388,40 @@ test('GET /api/channels/list adds displayHealth without changing channel state',
     assert.equal(response.headers.get('cache-control'), 'no-store')
     assert.equal(fixture.healthStore.calls.reads.length, 1)
     assert.equal(fixture.channels[0].displayHealth, undefined)
+})
+
+test('channel list projects only the final usage row by ID and never falls back to delegate evidence', async t => {
+    const history = offlineUsageHistory()
+    const channels = ['chan-a', 'chan-b', 'chan-c'].map(id => ({ ...makeChannel(), id }))
+    const fixture = channelRouteFixture(t, { history, channels })
+    const report = { success: true, at: 10 }
+    fixture.healthStore.getDisplayHealth = async () => ({ test: report, lastSuccessAt: 11, lastCall: { at: 12 } })
+    const request = await serve(t, fixture.router, '/api/channels')
+    await history.usageStats.record({ channelId: 'chan-b', source: 'chat' })
+    await history.usageStats.record({
+        channelId: 'chan-b',
+        source: 'bym',
+        success: false,
+        previousChannelId: 'chan-a',
+        switchChain: ['chan-a', 'chan-b'],
+        request: { text: 'private' },
+        response: { text: 'private' }
+    })
+    const { id, timestamp } = JSON.parse(history.rows[0])
+    await history.usageStats.record({ channelId: 'chan-b', source: 'test' })
+    const response = await request('/list?withStats=1')
+    const empty = { test: report, lastSuccessAt: null, lastCall: null }
+    assert.deepEqual(response.body.data.map(channel => channel.displayHealth), [
+        empty,
+        { ...empty, lastCall: { id, at: timestamp, source: 'bym', success: false } },
+        empty
+    ])
+    history.usageStats.getLatestChannelCalls = () => {
+        throw new Error('offline')
+    }
+    const degraded = await request('/list')
+    assert.equal(degraded.status, 200)
+    assert.deepEqual(degraded.body.data.map(channel => channel.displayHealth), [empty, empty, empty])
 })
 
 test('single-model and non-stream batch results are recorded by channel, model and supplied run', async t => {
@@ -521,11 +556,7 @@ test('an unconfigured model still dispatches when no health ticket is issued', a
 
     assert.equal(response.status, 200)
     assert.equal(dispatched, 1)
-    assert.deepEqual(await store.getDisplayHealth(fixture.channels[0]), {
-        test: null,
-        lastSuccessAt: null,
-        lastCall: null
-    })
+    assert.deepEqual(await store.getDisplayHealth(fixture.channels[0]), { test: null, lastSuccessAt: null })
 })
 
 test('channel primary locked test records test outcome but preserves existing status/stat side effects', async t => {

@@ -153,11 +153,6 @@ function cleanStoredResult(value) {
     return { passed: value.passed, at: value.at }
 }
 
-function cleanLastCall(value) {
-    if (!isRecord(value) || !validEpoch(value.at) || typeof value.success !== 'boolean') return null
-    return { at: value.at, success: value.success }
-}
-
 function emptyEntry(signature = null) {
     return {
         signature,
@@ -167,8 +162,7 @@ function emptyEntry(signature = null) {
         seenRunIds: new Set(),
         results: new Map(),
         latestTaskByModel: new Map(),
-        lastSuccessAt: null,
-        lastCall: null
+        lastSuccessAt: null
     }
 }
 
@@ -186,7 +180,6 @@ function decodeState(stored) {
         )
         if (typeof value.lastSuccessAt === 'number' && validEpoch(value.lastSuccessAt))
             entry.lastSuccessAt = value.lastSuccessAt
-        entry.lastCall = cleanLastCall(value.lastCall)
         if (isValidHealthRunId(value.evidenceRunId)) {
             entry.evidenceRunId = value.evidenceRunId
             entry.latestRunId = value.evidenceRunId
@@ -222,8 +215,7 @@ function encodeState(entries) {
             evidenceRunId: entry.evidenceRunId,
             runHistory: [...entry.seenRunIds].slice(-32),
             results,
-            lastSuccessAt: entry.lastSuccessAt,
-            lastCall: cleanLastCall(entry.lastCall)
+            lastSuccessAt: entry.lastSuccessAt
         }
     }
     return { version: STORAGE_VERSION, channels }
@@ -262,11 +254,7 @@ export function buildDisplayHealth(channel, entry = null) {
         }
     }
 
-    return {
-        test,
-        lastSuccessAt: entry?.lastSuccessAt ?? null,
-        lastCall: signatureMatches ? cleanLastCall(entry.lastCall) : null
-    }
+    return { test, lastSuccessAt: entry?.lastSuccessAt ?? null }
 }
 
 async function readStateFile(filePath) {
@@ -345,7 +333,7 @@ export class ChannelDisplayHealthStore {
         this.flushDelayMs = flushDelayMs
         this.logger = logger
         this.entries = new Map()
-        this.pendingCalls = new Map()
+        this.pendingSuccess = new Map()
         this.pendingMutations = []
         this.loadPromise = null
         this.loaded = false
@@ -390,16 +378,17 @@ export class ChannelDisplayHealthStore {
     }
 
     _applyPendingMutations() {
+        for (const { channel, at } of this.pendingSuccess.values()) this._mergeLastSuccess(channel, at)
+        this.pendingSuccess.clear()
         const mutations = this.pendingMutations.splice(0)
         for (const mutation of mutations) mutation()
-        for (const [id, pending] of this.pendingCalls) this._mergeCalls(id, pending)
-        this.pendingCalls.clear()
     }
 
-    _entryForChannel(channel, signature = getChannelConfigSignature(channel)) {
+    _entryForChannel(channel) {
         if (!channel || typeof channel.id !== 'string' || !channel.id || channel.id.length > MAX_CHANNEL_ID_LENGTH) {
             throw new TypeError('A valid channel object is required for health evidence')
         }
+        const signature = getChannelConfigSignature(channel)
         let entry = this.entries.get(channel.id)
         if (!entry) {
             entry = emptyEntry(signature)
@@ -419,21 +408,15 @@ export class ChannelDisplayHealthStore {
             entry.results.clear()
             entry.latestTaskByModel.clear()
             entry.lastSuccessAt = null
-            entry.lastCall = null
             this._markDirty()
         }
         return entry
     }
 
-    _mergeCalls(id, { signature, lastCall, lastSuccessAt }) {
-        const entry = this._entryForChannel({ id }, signature)
-        if (lastSuccessAt !== null && (entry.lastSuccessAt === null || lastSuccessAt > entry.lastSuccessAt)) {
-            entry.lastSuccessAt = lastSuccessAt
-            this._markDirty()
-        }
-        // Legacy records have a success timestamp but no evidence of the most recent outcome.
-        if (lastCall.at >= (entry.lastCall?.at ?? entry.lastSuccessAt ?? 0)) {
-            entry.lastCall = lastCall
+    _mergeLastSuccess(channel, at) {
+        const entry = this._entryForChannel(channel)
+        if (entry.lastSuccessAt === null || at > entry.lastSuccessAt) {
+            entry.lastSuccessAt = at
             this._markDirty()
         }
         return true
@@ -577,26 +560,11 @@ export class ChannelDisplayHealthStore {
     }
 
     recordRealDelegateSuccess(channel, at = this.now()) {
-        return this._recordRealCall(channel, at, true)
-    }
-
-    recordRealDelegateFailure(channel, at = this.now()) {
-        return this._recordRealCall(channel, at, false)
-    }
-
-    _recordRealCall(channel, at, success) {
         const id = channel?.id
         if (!validEpoch(at) || typeof id !== 'string' || !id || id.length > MAX_CHANNEL_ID_LENGTH) return false
-        const signature = getChannelConfigSignature(channel)
-        const call = { signature, lastCall: { at, success }, lastSuccessAt: success ? at : null }
-        if (this.loaded) return this._mergeCalls(id, call)
-        // Keep only the latest outcome and latest success per configuration, not the mutable channel.
-        const previous = this.pendingCalls.get(id)
-        if (previous?.signature === signature) {
-            if (previous.lastCall.at > at) call.lastCall = previous.lastCall
-            if ((previous.lastSuccessAt ?? -1) > (call.lastSuccessAt ?? -1)) call.lastSuccessAt = previous.lastSuccessAt
-        }
-        this.pendingCalls.set(id, call)
+        if (this.loaded) return this._mergeLastSuccess(channel, at)
+        const previous = this.pendingSuccess.get(id)
+        if (previous === undefined || at > previous.at) this.pendingSuccess.set(id, { channel, at })
         this._ensureLoaded().catch(error =>
             this.logger?.warn?.('[ChannelDisplayHealth] 延迟加载展示状态失败:', error.message)
         )
@@ -639,14 +607,12 @@ export class ChannelDisplayHealthStore {
             entry.results.clear()
             entry.latestTaskByModel.clear()
             entry.lastSuccessAt = null
-            entry.lastCall = null
             this._markDirty()
         }
         if (this.loaded) {
             mutation()
             return Promise.resolve(true)
         }
-        this.pendingCalls.delete(channelId)
         this.pendingMutations.push(mutation)
         return this._ensureLoaded().then(() => true)
     }
@@ -659,7 +625,6 @@ export class ChannelDisplayHealthStore {
             mutation()
             return Promise.resolve(true)
         }
-        this.pendingCalls.delete(channelId)
         this.pendingMutations.push(mutation)
         return this._ensureLoaded().then(() => true)
     }

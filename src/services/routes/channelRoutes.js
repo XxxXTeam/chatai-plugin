@@ -4,6 +4,7 @@ import { createChannelDisplayOrderRoutes } from './channelDisplayOrderRoutes.js'
 import { channelManager, normalizeBaseUrl } from '../llm/ChannelManager.js'
 import { delegateRequest } from '../llm/LlmDelegator.js'
 import { statsService } from '../stats/StatsService.js'
+import { usageStats } from '../stats/UsageStats.js'
 import { chatLogger } from '../../core/utils/logger.js'
 import config from '../../../config/config.js'
 import { resolveThinkingOptions } from '../llm/ThinkingOptions.js'
@@ -93,11 +94,15 @@ router.get('/list', async (req, res) => {
         await channelManager.init()
         const channels = req.query.withStats ? channelManager.getAllWithStats() : channelManager.getAll()
         await channelDisplayHealthStore.reconcileChannels(channels)
+        const latest = Promise.resolve()
+            .then(() => usageStats.getLatestChannelCalls(channels.map(channel => channel.id)))
+            .catch(() => new Map())
         const data = await Promise.all(
-            channels.map(async channel => ({
-                ...attachKeyRuntime(channel),
-                displayHealth: await channelDisplayHealthStore.getDisplayHealth(channel)
-            }))
+            channels.map(async channel => {
+                const { test } = await channelDisplayHealthStore.getDisplayHealth(channel)
+                const lastCall = (await latest).get(channel.id) ?? null
+                return { ...attachKeyRuntime(channel), displayHealth: { test, lastSuccessAt: null, lastCall } }
+            })
         )
         res.setHeader('Cache-Control', 'no-store')
         res.json(ApiResponse.ok(data))
